@@ -8,7 +8,7 @@
 
 ## 接手后先做什么
 
-1. 在仓库根目录检查 `git status --short --branch` 和 `git log -1`，查看用户是否已有未提交修改。11 月 21 日回测以 `e1215b230dfcd37febbee8ff14aa2a3c00f6257d` 为基线，现场修复及后续整理已纳入 Git 跟踪。再次同步前，应核对并保留本地修改。用 `adb devices -l` 确认手机在线，核对已解锁、1080×2400 竖屏和应用当前画面。只有一台已授权真机时程序会自行选择，多台时用 `-Serial` 指定。
+1. 在仓库根目录检查 `git status --short --branch` 和 `git log -1`，同步前核对并保留本地修改。用 `adb devices -l` 确认手机在线，核对已解锁、1080×2400 竖屏和应用当前画面。只有一台已授权真机时程序会自行选择，多台时用 `-Serial` 指定。
 2. 有历史截图时先用 `-Image <截图路径>` 离线检查。手机停在「我的」「领币页」或「加次数」时，可先运行下方的只读命令。只读模式只识别当前画面，屏幕之外的任务不在预览结果里。
 3. 用户要求真机回测时，按当前任务状态续跑。优先通过程序保存的截图和日志判断执行效果。当前结论以 [项目状态](项目状态.md) 中的日期和证据为准。
 
@@ -28,6 +28,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\run.ps1 -Task all -Execute
 # 单独导航到游戏中心
 powershell -NoProfile -ExecutionPolicy Bypass -File .\run.ps1 -OpenGameCenter
 ```
+
+## 当前项目记忆
+
+11 月 28 日至 30 日的代码和模板已汇总到 `main` 的 `2ebb0f8`。最近一轮真机于 11 月 30 日跑完 8 个阶段，最终 266 次，退出码 0。用时 37 分 06 秒，包含排查和两次续跑。11 月 29 日用时 35 分 35 秒，另有 1 项 10 秒浏览待验证。比较效率时从首次启动计到最后扫描完毕，保留恢复和续跑时间，并把每日任务数、到账结果和待验证项一起列出。阶段证据见 [11 月 30 日回测](项目状态.md#2026-11-30-真机效率回测) 和 [11 月 29 日回测](项目状态.md#2026-11-29-真机效率回测)。
+
+- **广告落地和退出**。`browse_external` 已真机验证微信画布广告活动的精确匹配、计时、返回和 +3 结算。`dismiss_ad` 在新截图已识别到奖励或任务列表时直接交回调用方，记录 `ad_changed_before_dismiss`。确认同一前台广告的关闭键持续被遮挡时，保存截图后使用一次系统返回，记录 `ad_dismiss_back`。启动活动向目标页切换期间的短间隔重新识别已通过离线测试。
+- **直播退出**。`close_promo_live` 按当前截图优先关闭可见的关注浮层或商品层，再退出直播间。11 月 30 日真机记录 `live_close_tapped` 的 `follow_popup` 和 `room`，返回后从 3/15 续跑。`templates/live_products_close.png` 对应的 `products` 分支已用故障截图回放，待真机验证点击后返回和到账。
+- **进度 OCR**。`read_progress` 在常用处理失败后对深色笔画重新裁剪识别，成功时 `progress.file` 指向 `-dark.png`。仅同一任务且原始裁剪像素完全相同时复用上次确认的进度，证据为 `ocr_reused_from`。11 月 29 日和 30 日各有 4 次备用识别成功，另有 39 次和 32 次进度复用。
+- **游戏回退与补跑**。`return_game60_panel` 确认已回到首页活动时，走「我的 → 领币页 → 加次数」，记录 `game60_return_via_main`。`finish_games` 在后台计时后查找同一任务行。仍显示「去完成」时记录 `game60_settlement_recheck`，等待 5 秒并复拍，确认仍可执行才前台补跑。下一轮重点核对这两个分支，以及 `game60_foreground_retry` 后是否出现 `game60_confirmed`。11 月 30 日的 60 秒游戏阶段用时 892.0 秒，比前一轮多 164.4 秒。
+- **待验证与真实到账**。10 秒浏览首次触发验证时保存截图和对应任务行，记录 `timed_verification_deferred`。同一次执行中，回到浏览阶段时暂缓该行的「去完成」。只有同一行实际领取并核对增量后才从待验证记录移除。扫描完仍有待验证项时检查 `timed_verification_pending` 和退出码 2。11 月 30 日完成了 6 项 10 秒浏览。首次遇验证后避免重复打开同一行的分支已通过离线回归，待相同页面再次出现时核对。
+- **回测和取证**。以 `task_complete`、`game60_confirmed` 和 `timed_confirmed` 核对到账。听书和短剧的连续播放另看 `timed_media_completed`。11 月 30 日留有 32 秒和 62 秒的完整计时，最终截图是 `runs/20261130-070626-637803/screen-120-stage-end.jpg`。改动后用项目 `.venv` 执行 `python -m unittest discover -s tests -q` 和 `python -m py_compile coin_helper.py tests/test_automation.py`，并检查 `git diff --check`。基线为 52 项离线测试通过。
 
 ## 改哪里、怎么验证
 
