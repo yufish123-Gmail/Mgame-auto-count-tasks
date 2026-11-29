@@ -51,6 +51,19 @@ class AutomationTests(unittest.TestCase):
         self.assertEqual(ocr.call_count, 3)
         self.trace.record.assert_any_call("progress", completed=1, total=5, ocr_reused_from="progress-settled.png")
 
+    def test_progress_retries_with_dark_strokes_when_orange_mask_removes_them(self):
+        self.trace.last_progress = None
+        self.vision.task_title.return_value = (35, 20, 100, 40)
+        image = helper.np.full((80, 300, 3), 255, dtype=helper.np.uint8)
+        image[24:34, 117:123] = (45, 90, 107)
+        with patch.object(helper, "read_ocr", side_effect=["3,5", "3/5"]) as ocr:
+            self.assertEqual(helper.read_progress(image, self.vision, self.trace, "highlight"), (3, 5))
+            self.assertEqual(helper.read_progress(image.copy(), self.vision, self.trace, "before-tap"), (3, 5))
+        first, retry = ocr.call_args_list
+        self.assertTrue(helper.np.all(first.args[1] == 255))
+        self.assertTrue(helper.np.any(retry.args[1] == 0))
+        self.assertEqual(retry.args[2], "progress-highlight-dark.png")
+
     def test_find_task_handles_reward_that_appeared_after_recovery(self):
         popup, task_page = object(), object()
         self.phone.frame.return_value = popup
@@ -59,6 +72,101 @@ class AutomationTests(unittest.TestCase):
             self.assertIs(helper.find_task(self.phone, self.vision, self.trace), task_page)
         self.trace.snapshot.assert_called_once_with(self.phone, "list-late-reward", image=popup)
         self.phone.scroll.assert_not_called()
+
+    def test_ad_with_obscured_close_uses_back_after_rechecking_the_foreground(self):
+        component = [helper.MGAME, "ad.Activity"]
+        self.phone.foreground_component.return_value = component
+        self.vision.match.return_value = None
+        clock = Clock()
+        with (
+            patch.object(helper, "observe", return_value=("ad", None)),
+            patch.object(helper, "time", clock),
+        ):
+            helper.dismiss_ad(self.phone, self.vision, self.trace)
+        self.assertGreaterEqual(clock.now, 5)
+        self.phone.tap.assert_not_called()
+        self.phone.back.assert_called_once_with()
+        self.trace.snapshot.assert_called_once_with(
+            self.phone, "ad-close-obscured", image=self.phone.frame.return_value, component=component,
+        )
+
+    def test_ad_already_replaced_by_reward_does_not_send_input(self):
+        with patch.object(helper, "observe", return_value=("reward", None)):
+            helper.dismiss_ad(self.phone, self.vision, self.trace)
+        self.phone.tap.assert_not_called()
+        self.phone.back.assert_not_called()
+        self.trace.record.assert_called_once_with("ad_changed_before_dismiss", state="reward")
+
+    def test_wechat_landing_recognition_requires_the_confirmed_ad_activity(self):
+        package = helper.WECHAT_AD[0]
+        self.phone.foreground_component.side_effect = [helper.WECHAT_AD, [package, "com.tencent.mm.ui.LauncherUI"]]
+        self.assertTrue(helper.is_landing_app(self.phone, package, helper.LANDING_APPS))
+        self.assertFalse(helper.is_landing_app(self.phone, package, helper.LANDING_APPS))
+
+    def test_external_ad_waits_for_the_confirmed_activity_before_starting_the_timer(self):
+        clock = Clock()
+        package = helper.WECHAT_AD[0]
+        self.phone.foreground.return_value = package
+        self.phone.foreground_component.side_effect = lambda: (
+            [package, "com.tencent.mm.ui.LauncherUI"] if clock.now < 0.4 else helper.WECHAT_AD
+        )
+        with patch.object(helper, "time", clock):
+            self.assertFalse(helper.browse_external(self.phone, self.vision, self.trace, seconds=5))
+        self.assertEqual(clock.waits[0], 0.4)
+        self.assertGreaterEqual(clock.now, 7.4)
+        self.assertLess(clock.now, 7.8)
+        self.phone.return_to_mgame.assert_called_once_with()
+
+    def test_live_exit_closes_the_visible_layers_before_the_room(self):
+        products, follow, room = object(), object(), object()
+        targets = {(products, "live_products_close"): (982, 480, 1046, 544),
+                   (follow, "live_follow_heading"): (262, 1691, 828, 1754),
+                   (follow, "live_follow_close"): (993, 1603, 1030, 1637),
+                   (room, "live_exit"): (977, 159, 1023, 203)}
+        component = [helper.MGAME, helper.PROMO_LIVE]
+        self.phone.foreground_component.side_effect = [component] * 6 + [[helper.MGAME, "list.Activity"]]
+        self.phone.frame.side_effect = [products, follow, room]
+        self.vision.match.side_effect = lambda image, name, *_args, **_kwargs: targets.get((image, name))
+        with patch.object(helper, "time", Clock()):
+            helper.close_promo_live(self.phone, self.vision, self.trace)
+        self.assertEqual([call.args[0] for call in self.phone.tap.call_args_list],
+                         [(1014, 512), (1011, 1620), (1000, 181)])
+
+    def test_game_return_uses_confirmed_main_activity_without_waiting_for_game_exit(self):
+        self.phone.foreground_component.return_value = helper.MGAME_MAIN.split("/", 1)
+        self.vision.identify.return_value = ("unknown", None)
+        clock = Clock()
+        with patch.object(helper, "time", clock), patch.object(helper, "game60_panel") as panel:
+            self.assertIs(helper.return_game60_panel(self.phone, self.vision, self.trace), panel.return_value)
+        panel.assert_called_once_with(self.phone, self.vision, self.trace)
+        self.trace.record.assert_called_once_with("game60_return_via_main")
+        self.phone.back.assert_not_called()
+        self.assertEqual(clock.waits, [])
+
+    def test_game_rechecks_the_same_row_before_replaying_in_foreground(self):
+        self.trace.directory = Path("runs")
+        self.phone.foreground_component.return_value = helper.MGAME_MAIN.split("/", 1)
+        frame = self.phone.frame.return_value
+        go = (900, "go", (900, 850, 960, 900))
+        claim = (900, "claim", (900, 850, 960, 900))
+        clock = Clock()
+        with (
+            patch.object(helper, "time", clock),
+            patch.object(helper, "game60_panel", return_value=frame),
+            patch.object(helper, "scan_game60", side_effect=[(frame, go), (frame, go), (frame, claim), (frame, None)]) as scan,
+            patch.object(helper, "game60_title"),
+            patch.object(helper, "game60_rows"),
+            patch.object(helper, "same_game60", side_effect=[go, claim]),
+            patch.object(helper, "save_image"),
+            patch.object(helper, "play_game60", return_value=frame) as play,
+            patch.object(helper, "timed_count", return_value=10),
+            patch.object(helper, "confirm_reward_count", return_value=(frame, 13)),
+        ):
+            helper.finish_games(self.phone, self.vision, self.trace)
+        play.assert_called_once_with(self.phone, self.vision, self.trace, seconds=helper.GAME_WAIT_SECONDS, foreground=False)
+        self.assertEqual([call.args[3] for call in scan.call_args_list], ["either"] * 4)
+        self.assertEqual(clock.waits, [5, 2])
+        self.trace.record.assert_any_call("game60_confirmed", before=10, after=13)
 
     def test_browse_verification_stops_without_input_or_retry(self):
         for activity in helper.BROWSE_VERIFICATION_ACTIVITIES:
@@ -80,6 +188,27 @@ class AutomationTests(unittest.TestCase):
             helper.Phone.recover_mgame_main(self.phone, self.vision, self.trace)
         self.phone.restart_mgame.assert_called_once_with(self.vision, self.trace)
         self.trace.record.assert_any_call("recovery_stuck_game_restart")
+
+    def test_home_profile_tab_requires_verified_labels_and_current_activity(self):
+        main = helper.MGAME_MAIN.split("/", 1)
+        frame = helper.np.zeros((2400, 1080, 3), dtype=helper.np.uint8)
+        profile = {"text": "我的", "box": [944, 133, 998, 157]}
+        recommend = {"text": "推荐", "box": [80, 133, 133, 157]}
+        for labels, components, expected in (
+            ([profile], [main], False),
+            ([profile, recommend], [main, [helper.MGAME, helper.PROMO_ACTIVITY]], False),
+            ([profile, recommend], [main, main], True),
+        ):
+            with self.subTest(labels=labels, components=components):
+                self.phone.reset_mock()
+                self.phone.foreground_component.side_effect = components
+                with patch.object(helper, "read_ocr", return_value=helper.json.dumps(labels)):
+                    actual = helper.Phone.open_profile_from_main(self.phone, frame, self.trace)
+                self.assertEqual(actual, expected)
+                if expected:
+                    self.phone.tap.assert_called_once_with((971, 2325))
+                else:
+                    self.phone.tap.assert_not_called()
 
     def test_recovery_stops_after_three_stage_attempts(self):
         with patch.object(helper, "finish_task", side_effect=helper.LandingUnconfirmed("unknown")) as finish:
@@ -188,19 +317,26 @@ class AutomationTests(unittest.TestCase):
 
     def test_full_run_handles_independent_stages_before_handing_off_verification(self):
         calls = []
+        blocked_row = object()
 
-        def finish_timed(phone, vision, trace, rule, *, continue_after_verification=False):
+        def finish_timed(phone, vision, trace, rule, *, continue_after_verification=False, pending_verification=None):
             calls.append((rule, continue_after_verification))
-            if rule == "browse10":
-                raise helper.VerificationRequired("manual verification")
+            if rule != "browse10":
+                return
+            if continue_after_verification:
+                if calls.count(("browse10", True)) == 1:
+                    pending_verification.append(blocked_row)
+                    raise helper.LandingUnconfirmed("other landing changed")
+                self.assertEqual(pending_verification, [blocked_row])
+            raise helper.VerificationRequired("manual verification")
 
         with patch.object(helper, "finish_games"), patch.object(helper, "finish_browse10", side_effect=finish_timed):
             with self.assertRaises(helper.VerificationRequired):
                 helper.run_stages(self.phone, self.trace, "all", [], set())
 
         self.assertEqual(calls, [("browse10", False), ("play20", False), ("listen30", False),
-                                 ("watch60", False), ("browse10", True)])
-        self.phone.recover_mgame_main.assert_called_once()
+                                 ("watch60", False), ("browse10", True), ("browse10", True)])
+        self.assertEqual(self.phone.recover_mgame_main.call_count, 2)
         self.assertFalse(any(call.args[0] == "all_stages_finished" for call in self.trace.record.call_args_list))
 
     def test_browse_verification_is_cleared_only_by_the_same_row_settlement(self):
@@ -208,6 +344,24 @@ class AutomationTests(unittest.TestCase):
             with self.subTest(same_row=same_row):
                 self.trace.reset_mock()
                 self.check_browse_verification_settlement(same_row)
+
+    def test_first_browse_verification_remembers_the_row_for_deferred_scan(self):
+        key = MagicMock()
+        pending = []
+        self.trace.directory = Path("runs")
+        with (
+            patch.object(helper, "close_share_dialog", return_value=False),
+            patch.object(helper, "game60_panel", return_value="list"),
+            patch.object(helper, "scan_game60", return_value=("list", (800, "go", None))),
+            patch.object(helper, "browse10_key", return_value=key),
+            patch.object(helper, "browse10_reward", return_value=2),
+            patch.object(helper, "tap_browse10_row"),
+            patch.object(helper, "browse10_landing", side_effect=helper.VerificationRequired("manual")),
+            patch.object(helper, "save_image"),
+        ):
+            with self.assertRaises(helper.VerificationRequired):
+                helper.finish_browse10(self.phone, self.vision, self.trace, pending_verification=pending)
+        self.assertEqual(pending, [key.copy.return_value])
 
     def check_browse_verification_settlement(self, same_row):
         blocked_key, ready_key = MagicMock(), MagicMock()

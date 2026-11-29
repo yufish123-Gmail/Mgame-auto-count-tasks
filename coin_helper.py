@@ -41,10 +41,11 @@ DOUYIN_PACKAGE = "com.ss.android.ugc.aweme"
 DOUYIN_OPEN_BUTTON = (215, 2120, 870, 2230)
 PROMO_VIDEO_END_BUTTON = (433, 1325, 647, 1434)
 PROMO_EXTERNAL_APPS = {"com.dianping.v1"}
+WECHAT_AD = ["com.tencent.mm", "com.tencent.mm.plugin.sns.ad.landingpage.ui.activity.DynamicCanvasPageUI"]
 GOODS_EXTERNAL_APPS = {
     "com.qiyi.video", "com.UCMobile", "com.tencent.qqlive", DOUYIN_PACKAGE,
     "com.ss.android.article.lite", "cn.missevan", "com.sina.weibo",
-    "com.quark.browser", "com.taobao.idlefish",
+    "com.quark.browser", "com.taobao.idlefish", "com.phoenix.read",
 }
 GAME_ACTIVITY = "com.meituan.android.mgc.container.MGCGameActivity"
 GAME_AD = "com.windmill.sdk.widget.InterstitialView_4012001"
@@ -71,6 +72,7 @@ LANDING_APPS = {
 }
 SIZE = (1080, 2400)
 CHANCES = (62, 396, 148, 458)
+PROFILE_COINS_REGION = (850, 735, 1055, 1180)
 
 
 @dataclass(frozen=True)
@@ -338,19 +340,28 @@ class Phone:
                     continue
                 if vision.identify(image)[0] == "profile":
                     return
-                top = 2180
-                raw = read_ocr(trace, image[top:2355], "recovery-home-tabs.png", layout=True)
-                tabs = [(re.sub(r"\s+", "", line["text"]), line["box"]) for line in json.loads(raw)]
-                profile = [box for label, box in tabs if label == "我的" and 880 < box[0] < 1030]
-                if len(profile) == 1 and any(label == "推荐" for label, _ in tabs):
-                    if self.foreground_component() == main:
-                        x, y = center(tuple(round(value) for value in profile[0]))
-                        self.tap((x, y + top))
-                        trace.record("recovery_profile_tab_tapped", point=(x, y + top))
-                        wait_for_page(self, vision, {"profile"}, timeout=8, trace=trace)
-                        return
+                if self.open_profile_from_main(image, trace):
+                    wait_for_page(self, vision, {"profile"}, timeout=8, trace=trace)
+                    return
             time.sleep(0.5)
         raise LandingUnconfirmed("重启后未确认Mgame的「我的」页面。")
+
+    def open_profile_from_main(self, image, trace):
+        main = MGAME_MAIN.split("/", 1)
+        if self.foreground_component() != main:
+            return False
+        top = 2180
+        raw = read_ocr(trace, image[top:2355], "recovery-home-tabs.png", layout=True, reuse=True)
+        tabs = [(re.sub(r"\s+", "", line["text"]), line["box"]) for line in json.loads(raw)]
+        profile = [box for label, box in tabs if label == "我的" and 880 < box[0] < 1030]
+        if len(profile) != 1 or not any(label == "推荐" for label, _ in tabs):
+            return False
+        if self.foreground_component() != main:
+            return False
+        x, y = center(tuple(round(value) for value in profile[0]))
+        self.tap((x, y + top))
+        trace.record("recovery_profile_tab_tapped", point=(x, y + top))
+        return True
 
 
 def check_size(image):
@@ -428,7 +439,7 @@ class Vision:
         yellow = (pixels[:, :, 2] > 200) & (pixels[:, :, 1] > 165) & (pixels[:, :, 0] < 130)
         if float(np.mean(yellow)) < 0.70:
             return None
-        text = read_ocr(trace, pixels, "promo-ad-button.png")
+        text = read_ocr(trace, pixels, "promo-ad-button.png", reuse=True)
         if not re.fullmatch(r"点击并浏览(?:5|10)秒领奖励", re.sub(r"\s+", "", text)):
             return None
         return region
@@ -473,7 +484,7 @@ class Vision:
             target = self.match(image, "add_chances", (38, 735, 218, 872))
             return ("coins", target) if target and self.bright(crop(image, target), 185) else ("unknown", None)
         if self.match(image, "profile_tab", (900, 2250, 1045, 2350)):
-            target = self.match(image, "coins_entry", (850, 870, 1055, 1180))
+            target = self.match(image, "coins_entry", PROFILE_COINS_REGION)
             if target:
                 return "profile", target
         return "unknown", None
@@ -506,6 +517,13 @@ def read_ocr(trace, image, filename, *, layout=False, reuse=False):
     return result
 
 
+def read_progress_values(trace, image, filename):
+    output = read_ocr(trace, image, filename)
+    values = re.findall(r"(?<!\d)(\d{1,2})\s*[/／]\s*(\d{1,2})(?!\d)", output)
+    progress = [(int(done), int(total)) for done, total in values]
+    return [(done, total) for done, total in progress if 0 <= done <= total <= 30 and total > 0]
+
+
 def read_progress(image, vision, trace, label):
     title = vision.task_title(image)
     if title is None:
@@ -513,8 +531,14 @@ def read_progress(image, vision, trace, label):
     left, top, right, bottom = title
     inset = 17 if vision.task.key == "promo" else 8
     snippet = crop(image, (right + inset, top - 4, min(right + 175, 820), bottom + 4))
-    path = trace.directory / f"progress-{label}.png"
-    gray = cv2.cvtColor(snippet, cv2.COLOR_BGR2GRAY)
+    previous = trace.last_progress
+    if previous is not None:
+        task, pixels, done, total, source = previous
+        if task == vision.task.key and np.array_equal(pixels, snippet):
+            trace.record("progress", completed=done, total=total, ocr_reused_from=source)
+            return done, total
+    original_gray = cv2.cvtColor(snippet, cv2.COLOR_BGR2GRAY)
+    gray = original_gray.copy()
     blue, green, red = cv2.split(snippet)
     # The orange task decoration can overlap a dark progress digit.
     tinted = (red.astype(np.int16) - blue > 45) & (green.astype(np.int16) - blue > 12)
@@ -522,17 +546,19 @@ def read_progress(image, vision, trace, label):
     enlarged = cv2.resize(gray, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
     _, binary = cv2.threshold(enlarged, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
     padded = cv2.copyMakeBorder(binary, 20, 20, 20, 20, cv2.BORDER_CONSTANT, value=255)
-    previous = trace.last_progress
-    if previous is not None:
-        task, pixels, done, total, source = previous
-        if task == vision.task.key and np.array_equal(pixels, padded):
-            trace.record("progress", completed=done, total=total, ocr_reused_from=source)
-            return done, total
-    source = path.name
-    output = read_ocr(trace, padded, path.name)
-    values = re.findall(r"(?<!\d)(\d{1,2})\s*[/／]\s*(\d{1,2})(?!\d)", output)
-    values = [value for value in values if 0 <= int(value[0]) <= int(value[1]) <= 30 and int(value[1]) > 0]
-    if not values:
+    source = f"progress-{label}.png"
+    values = read_progress_values(trace, padded, source)
+    if len(values) != 1:
+        # Keep the dark strokes where removing the orange overlay breaks a digit.
+        dark = cv2.resize(original_gray, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
+        _, dark = cv2.threshold(dark, 135, 255, cv2.THRESH_BINARY)
+        x, y, width, height = cv2.boundingRect(255 - dark)
+        if width > 1 and height > 1:
+            tight = cv2.resize(dark[y:y + height, x:x + width], None, fx=0.75, fy=0.75, interpolation=cv2.INTER_AREA)
+            retry = cv2.copyMakeBorder(tight, 30, 30, 30, 30, cv2.BORDER_CONSTANT, value=255)
+            source = f"progress-{label}-dark.png"
+            values = read_progress_values(trace, retry, source)
+    if len(values) != 1:
         points = cv2.findNonZero(255 - binary)
         if points is not None:
             x, y, width, height = cv2.boundingRect(points)
@@ -541,18 +567,14 @@ def read_progress(image, vision, trace, label):
                 resized = cv2.resize(tight, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
                 retry = cv2.copyMakeBorder(resized, 30, 30, 30, 30, cv2.BORDER_CONSTANT, value=255)
                 source = f"progress-{label}-retry-{scale}.png"
-                output = read_ocr(trace, retry, source)
-                values = re.findall(r"(?<!\d)(\d{1,2})\s*[/／]\s*(\d{1,2})(?!\d)", output)
-                values = [value for value in values if 0 <= int(value[0]) <= int(value[1]) <= 30 and int(value[1]) > 0]
+                values = read_progress_values(trace, retry, source)
                 if len(values) == 1:
                     break
     if len(values) != 1:
-        raise Stop(f"未能读取任务进度，请检查 {path.name}。")
-    done, total = map(int, values[0])
-    if not 0 <= done <= total <= 30 or total == 0:
-        raise Stop(f"无法确认任务进度 {done}/{total}。")
-    trace.last_progress = (vision.task.key, padded, done, total, source)
-    trace.record("progress", completed=done, total=total)
+        raise Stop(f"未能读取任务进度，请检查 progress-{label}.png。")
+    done, total = values[0]
+    trace.last_progress = (vision.task.key, snippet.copy(), done, total, source)
+    trace.record("progress", completed=done, total=total, file=source)
     return done, total
 
 
@@ -590,7 +612,7 @@ class Trace:
 
     def evidence(self, image, state, box, filename):
         regions = {
-            "profile": (850, 870, 1055, 1180),
+            "profile": (850, max(735, box[1] - 8), 1055, min(1180, box[3] + 10)) if box else None,
             "coins": (0, 690, 255, 855),
             "task": (0, max(699, box[1] - 48), 1048, min(2350, box[3] + 68)) if box else None,
             "ad": (140, 1450, 940, 1625),
@@ -619,7 +641,7 @@ def observe(image, vision, trace=None):
 
 
 def is_travel_promo(image, trace):
-    title = read_ocr(trace, crop(image, (345, 268, 745, 341)), "promo-travel-title.png")
+    title = read_ocr(trace, crop(image, (345, 268, 745, 341)), "promo-travel-title.png", reuse=True)
     return "境外酒店" in re.sub(r"\s+", "", title)
 
 
@@ -628,7 +650,7 @@ def is_ranked_promo(image, trace):
     blue, _, red = cv2.split(banner)
     if np.mean((blue > 145) & (red > 70)) < 0.45:
         return False
-    title = read_ocr(trace, banner, "promo-rank-title.png")
+    title = read_ocr(trace, banner, "promo-rank-title.png", reuse=True)
     return bool(re.search(r"好评榜|人气榜|热销榜|排行榜", re.sub(r"\s+", "", title)))
 
 
@@ -644,25 +666,25 @@ def promo_fullscreen_button(image, activity, trace):
         instruction, label = "浏览6秒领取奖励", "立即前往"
     else:
         return None
-    text = read_ocr(trace, crop(image, banner), "promo-fullscreen-banner.png")
+    text = read_ocr(trace, crop(image, banner), "promo-fullscreen-banner.png", reuse=True)
     instruction_matches = instruction in re.sub(r"\s+", "", text).lower()
     if instruction_matches:
-        text = read_ocr(trace, crop(image, button), "promo-fullscreen-button.png")
+        text = read_ocr(trace, crop(image, button), "promo-fullscreen-button.png", reuse=True)
         if re.sub(r"\s+", "", text) == label:
             return button
     if activity == PROMO_VIDEO_AD:
         card = crop(image, (370, 1091, 710, 1556))
-        text = read_ocr(trace, card, "promo-video-end-card.png")
+        text = read_ocr(trace, card, "promo-video-end-card.png", reuse=True)
         compact = re.sub(r"\s+", "", text)
         if "启动" in compact and "重新播放" in compact and any(
             app in compact for app in ("百度地图", "快手极速版")
         ):
             return PROMO_VIDEO_END_BUTTON
     if instruction_matches and activity == PROMO_PORTRAIT_AD:
-        app = read_ocr(trace, crop(image, (440, 1900, 645, 1988)), "promo-fullscreen-app.png")
+        app = read_ocr(trace, crop(image, (440, 1900, 645, 1988)), "promo-fullscreen-app.png", reuse=True)
         if re.sub(r"\s+", "", app) != "抖音":
             return None
-        text = read_ocr(trace, crop(image, DOUYIN_OPEN_BUTTON), "promo-fullscreen-button.png")
+        text = read_ocr(trace, crop(image, DOUYIN_OPEN_BUTTON), "promo-fullscreen-button.png", reuse=True)
         if re.sub(r"\s+", "", text) == "点击打开或下载第三方应用":
             return DOUYIN_OPEN_BUTTON
     return None
@@ -780,14 +802,29 @@ def tap_verified(phone, vision, trace, expected, label="", progress=None):
 
 
 def dismiss_ad(phone, vision, trace):
-    image = phone.frame()
-    if observe(image, vision, trace)[0] != "ad":
-        raise Stop("关闭前广告页面已变化。")
-    close = vision.match(image, "ad_close", (479, 1675, 603, 1890))
-    if close is None:
-        raise Stop("无法确认已有广告的关闭按钮。")
-    phone.tap(center(close))
-    trace.record("ad_dismissed")
+    deadline = time.monotonic() + 5
+    while True:
+        component = phone.foreground_component()
+        image = phone.frame()
+        state, _ = observe(image, vision, trace)
+        if state in {"reward", "reward_final", "list", "task", "task_unavailable", "coins", "profile"}:
+            trace.record("ad_changed_before_dismiss", state=state)
+            return
+        if state != "ad":
+            raise LandingUnconfirmed("关闭前广告页面已变化。")
+        close = vision.match(image, "ad_close", (479, 1675, 603, 1890))
+        if close and component[0] == MGAME and phone.foreground_component() == component:
+            phone.tap(center(close))
+            trace.record("ad_dismissed")
+            return
+        if time.monotonic() >= deadline:
+            if component[0] != MGAME or phone.foreground_component() != component:
+                raise LandingUnconfirmed("无法确认已有广告的关闭按钮。")
+            trace.snapshot(phone, "ad-close-obscured", image=image, component=component)
+            phone.back()
+            trace.record("ad_dismiss_back")
+            return
+        time.sleep(0.35)
 
 
 def find_task(phone, vision, trace, *, allow_missing=False, page=None):
@@ -798,6 +835,8 @@ def find_task(phone, vision, trace, *, allow_missing=False, page=None):
         state, _ = vision.identify(image)
     else:
         image, state, _ = page
+    if state == "unknown" and phone.open_profile_from_main(image, trace):
+        image, state, _ = wait_for_page(phone, vision, {"profile"})
     if state == "profile":
         tap_verified(phone, vision, trace, "profile")
         image, state, _ = wait_for_page(phone, vision, {"coins"})
@@ -865,7 +904,7 @@ def wait_for_landing_unlock(phone, trace, landing_apps, timeout):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         package = phone.foreground()
-        if package in landing_apps:
+        if is_landing_app(phone, package, landing_apps):
             trace.record("app_lock_unlocked", package=package)
             return package
         if package == MGAME:
@@ -874,21 +913,28 @@ def wait_for_landing_unlock(phone, trace, landing_apps, timeout):
     return APP_LOCK
 
 
+def is_landing_app(phone, package, landing_apps):
+    return package in landing_apps or (package == WECHAT_AD[0] and phone.foreground_component() == WECHAT_AD)
+
+
 def browse_external(phone, vision, trace, *, seconds=None, unlock_timeout=0):
     landing_apps = LANDING_APPS | PROMO_EXTERNAL_APPS | GOODS_EXTERNAL_APPS
     seconds = vision.task.seconds if seconds is None else seconds
     deadline = time.monotonic() + 10
+    unrecognized_since = None
     while time.monotonic() < deadline:
         package = phone.foreground()
-        if package in landing_apps or package == APP_LOCK:
+        if is_landing_app(phone, package, landing_apps) or package == APP_LOCK:
             break
         if package and package != MGAME:
-            # An app protected by the OS can appear briefly before its lock screen.
-            time.sleep(3)
-            if phone.foreground() == APP_LOCK:
-                package = APP_LOCK
-                break
-            raise LandingUnconfirmed(f"广告跳转到未识别的应用 {package}。")
+            # A launch activity may transition to the destination or the OS lock screen.
+            now = time.monotonic()
+            if unrecognized_since is None:
+                unrecognized_since = now
+            elif now - unrecognized_since >= 3:
+                raise LandingUnconfirmed(f"广告跳转到未识别的应用 {package}。")
+        else:
+            unrecognized_since = None
         time.sleep(0.4)
     else:
         raise LandingUnconfirmed("未确认落地应用，无法开始计时。")
@@ -913,17 +959,16 @@ def browse_external(phone, vision, trace, *, seconds=None, unlock_timeout=0):
                 package = foreground
                 last_allowed = time.monotonic()
                 until = last_allowed + seconds + 2
-            if foreground == package:
+            if is_landing_app(phone, foreground, landing_apps):
                 last_allowed = time.monotonic()
-            elif foreground in landing_apps:
-                trace.record("landing_changed", previous=package, package=foreground)
-                package = foreground
-                last_allowed = time.monotonic()
-                until = last_allowed + seconds + 2
+                if foreground != package:
+                    trace.record("landing_changed", previous=package, package=foreground)
+                    package = foreground
+                    until = last_allowed + seconds + 2
             elif foreground is not None or time.monotonic() - last_allowed > 1.5:
                 raise LandingUnconfirmed(f"浏览期间前台应用变化：{foreground}。")
             time.sleep(0.35)
-        if package != APP_LOCK and phone.foreground() != package:
+        if package != APP_LOCK and (phone.foreground() != package or not is_landing_app(phone, package, landing_apps)):
             raise LandingUnconfirmed("计时结束时广告落地页不在前台。")
     if package == APP_LOCK:
         trace.record("app_lock_return")
@@ -998,10 +1043,16 @@ def close_promo_live(phone, vision, trace):
         if phone.foreground_component() != [MGAME, PROMO_LIVE]:
             return
         image = phone.frame()
-        follow = vision.match(image, "live_follow", (400, 2155, 686, 2330))
+        follow = vision.match(image, "live_follow", (400, 2155, 686, 2330)) or vision.match(
+            image, "live_follow_heading", (230, 1660, 870, 1780), 0.88,
+        )
         if follow:
-            close = vision.match(image, "live_follow_close", (970, 1750, 1044, 1840))
+            target = "follow_popup"
+            close = vision.match(image, "live_follow_close", (970, 1585, 1048, 1850), 0.88)
+        elif close := vision.match(image, "live_products_close", (966, 455, 1067, 575), 0.90):
+            target = "products"
         else:
+            target = "room"
             close = vision.match(image, "live_exit", (962, 144, 1046, 219), 0.78)
             if close is None:
                 close = vision.match(image, "live_exit", (962, 144, 1046, 219), 0.94, white_mask=True)
@@ -1010,7 +1061,7 @@ def close_promo_live(phone, vision, trace):
         if phone.foreground_component() != [MGAME, PROMO_LIVE]:
             return
         phone.tap(center(close))
-        trace.record("live_close_tapped", target="follow_popup" if follow else "room", point=center(close))
+        trace.record("live_close_tapped", target=target, point=center(close))
         time.sleep(0.75)
     if phone.foreground_component() != [MGAME, PROMO_LIVE]:
         return
@@ -1250,7 +1301,7 @@ def browse10_reward(image, y, vision, trace, rule="browse10"):
             return 3
     enlarged = cv2.resize(binary, None, fx=3, fy=3, interpolation=cv2.INTER_NEAREST)
     padded = cv2.copyMakeBorder(enlarged, 20, 20, 20, 20, cv2.BORDER_CONSTANT, value=255)
-    value = re.sub(r"\s+", "", read_ocr(trace, padded, "browse10-reward.png"))
+    value = re.sub(r"\s+", "", read_ocr(trace, padded, "browse10-reward.png", reuse=True))
     if not re.fullmatch(r"\+?[1-9]", value):
         raise Stop(f"无法核对小字中的浏览奖励：{value!r}。")
     return int(value.lstrip("+"))
@@ -1328,7 +1379,14 @@ def game60_panel(phone, vision, trace):
     listing = {"list", "task", "task_unavailable"}
     rewards = {"reward", "reward_final"}
     entrance = {"profile", "coins"} | listing
-    image, state, _ = wait_for_page(phone, vision, entrance | rewards, timeout=15)
+    image, state = None, "unknown"
+    if phone.foreground_component() == MGAME_MAIN.split("/", 1):
+        image = phone.frame()
+        state, _ = vision.identify(image)
+        if state == "unknown":
+            phone.open_profile_from_main(image, trace)
+    if state not in entrance | rewards:
+        image, state, _ = wait_for_page(phone, vision, entrance | rewards, timeout=15)
     if state in rewards:
         _, (image, state, _) = dismiss_reward(phone, vision, trace)
         if state not in entrance:
@@ -1476,6 +1534,7 @@ def play_game60(phone, vision, trace, seconds=GAME_WAIT_SECONDS, *, foreground=F
 
 def return_game60_panel(phone, vision, trace):
     listing = {"list", "task", "task_unavailable"}
+    main = MGAME_MAIN.split("/", 1)
     deadline = time.monotonic() + 18
     back_sent = False
     while time.monotonic() < deadline:
@@ -1491,6 +1550,9 @@ def return_game60_panel(phone, vision, trace):
                 trace.record("game60_return")
                 return image
             if state in {"profile", "coins"}:
+                return game60_panel(phone, vision, trace)
+            if component == main:
+                trace.record("game60_return_via_main")
                 return game60_panel(phone, vision, trace)
             if component == [MGAME, GAME_AD_COMPACT]:
                 raise Stop("切回后仍显示飞猪插屏。")
@@ -1566,9 +1628,11 @@ def finish_games(phone, vision, trace, *, foreground=False):
             _, _, box = same_game60(fresh, game60_rows(vision, fresh), selected, "go")
             phone.tap(center(box))
             image = play_game60(phone, vision, trace, seconds=seconds, foreground=foreground)
-            image, row = scan_game60(phone, vision, image, "claim", title=selected)
-            if row is None and not foreground:
-                image, row = scan_game60(phone, vision, image, "either", title=selected)
+            image, row = scan_game60(phone, vision, image, "claim" if foreground else "either", title=selected)
+            if row is not None and row[1] == "go":
+                trace.record("game60_settlement_recheck")
+                time.sleep(5)
+                image, row = scan_game60(phone, vision, phone.frame(), "either", title=selected)
                 if row is not None and row[1] == "go":
                     trace.record("game60_foreground_retry")
                     fresh = phone.frame()
@@ -1598,7 +1662,7 @@ def is_store_detail(image, trace):
     gray = cv2.cvtColor(tabs, cv2.COLOR_BGR2GRAY)
     if np.mean(gray > 185) < 0.65:
         return False
-    labels = re.sub(r"\s+", "", read_ocr(trace, tabs, "browse-store-tabs.png"))
+    labels = re.sub(r"\s+", "", read_ocr(trace, tabs, "browse-store-tabs.png", reuse=True))
     return all(label in labels for label in ("团购", "评价", "推荐"))
 
 
@@ -1878,7 +1942,7 @@ def leave_novel_audio(phone, vision):
     raise Stop("未能确认小说章节预览或书库的返回入口。")
 
 
-def finish_browse10(phone, vision, trace, rule="browse10", *, continue_after_verification=False):
+def finish_browse10(phone, vision, trace, rule="browse10", *, continue_after_verification=False, pending_verification=None):
     if rule == "listen30":
         ad_seen = close_novel_ad(phone, vision, trace)
         if ad_seen and phone.foreground_component() == [MGAME, MGAME + ".msv.page.activity.MSVPageActivity"]:
@@ -1902,7 +1966,7 @@ def finish_browse10(phone, vision, trace, rule="browse10", *, continue_after_ver
             leave_drama(phone)
         image = game60_panel(phone, vision, trace)
     completed = []
-    pending = []
+    pending = [] if pending_verification is None else pending_verification
     launch_failures = 0
     moved_attempts = 0
     for index in range(20):
@@ -1934,12 +1998,14 @@ def finish_browse10(phone, vision, trace, rule="browse10", *, continue_after_ver
                     raise Stop("浏览后原任务未显示可领奖，未确认完成。")
                 before = tap_browse10_row(phone, vision, trace, icon, "claim", reward, rule)
         except VerificationRequired:
-            if not continue_after_verification or rule != "browse10":
+            if rule != "browse10":
                 raise
             pending.append(icon)
-            filename = f"browse10-verification-row-{index + 1}.png"
+            filename = f"browse10-verification-row-{datetime.now():%H%M%S-%f}.png"
             save_image(trace.directory / filename, icon)
             trace.record("timed_verification_deferred", rule=rule, reward=reward, file=filename)
+            if not continue_after_verification:
+                raise
             print("该浏览项需要人工验证，先核对同阶段其他任务。", flush=True)
             phone.recover_mgame_main(vision, trace)
             image = game60_panel(phone, vision, trace)
@@ -2174,6 +2240,7 @@ def run_stages(phone, trace, task_key, visions, settled, *, foreground_games=Fal
 
     deferred_promo = False
     deferred_verification = False
+    pending_browse_verification = []
     app_jump_attempted = set()
     for number, (key, label, vision) in enumerate(stages, start=1):
         trace.stage = key
@@ -2195,6 +2262,7 @@ def run_stages(phone, trace, task_key, visions, settled, *, foreground_games=Fal
                         finish_browse10(
                             phone, vision, trace, key,
                             continue_after_verification=key == "browse10" and deferred_verification,
+                            pending_verification=pending_browse_verification if key == "browse10" else None,
                         )
                     else:
                         finish_task(phone, vision, trace, allow_missing=not (key == "promo" and deferred_promo))
@@ -2205,7 +2273,7 @@ def run_stages(phone, trace, task_key, visions, settled, *, foreground_games=Fal
                     deferred_verification = deferred = True
                     stages.append((key, label, vision))
                     trace.record("stage_deferred", reason=str(exc))
-                    print("浏览任务需要人工验证，先完成后续阶段，最后再打开待处理项。", flush=True)
+                    print("浏览任务需要人工验证，已记录该项。先完成后续阶段，再核对其他浏览任务。", flush=True)
                     phone.recover_mgame_main(vision, trace)
                     break
                 except RoundUnsettled as exc:
@@ -2249,7 +2317,7 @@ def run_stages(phone, trace, task_key, visions, settled, *, foreground_games=Fal
 def resume_browsing(phone, trace):
     component = phone.foreground_component()
     package = component[0]
-    if package in LANDING_APPS | GOODS_EXTERNAL_APPS | PROMO_EXTERNAL_APPS | {APP_LOCK}:
+    if component == WECHAT_AD or package in LANDING_APPS | GOODS_EXTERNAL_APPS | PROMO_EXTERNAL_APPS | {APP_LOCK}:
         trace.snapshot(phone, "resume-external")
         phone.return_to_mgame()
         deadline = time.monotonic() + 8
@@ -2257,6 +2325,10 @@ def resume_browsing(phone, trace):
             time.sleep(0.4)
     image = phone.frame()
     vision = Vision()
+    if component == [MGAME, PROMO_LIVE]:
+        trace.snapshot(phone, "resume-live", image=image, component=component)
+        close_promo_live(phone, vision, trace)
+        return phone.frame()
     if vision.identify(image)[0] == "unknown":
         if close_share_dialog(phone, vision, trace, image):
             pass
@@ -2363,8 +2435,11 @@ def main():
                         break
                     if state == "ad":
                         dismiss_ad(phone, vision, trace)
-                        wait_for_page(phone, vision, {"coins", "list", "task", "task_unavailable"})
-                        break
+                        _, state, _ = wait_for_page(phone, vision, {
+                            "profile", "coins", "list", "task", "task_unavailable", "reward", "reward_final",
+                        })
+                        if state not in {"reward", "reward_final"}:
+                            break
                     if state in {"reward", "reward_final"}:
                         dismissed, _ = dismiss_reward(phone, vision, trace)
                         if dismissed == "reward_final" and sum(task.badge == vision.task.badge for task in TASKS) == 1:
