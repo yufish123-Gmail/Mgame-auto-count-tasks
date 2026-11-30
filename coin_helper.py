@@ -34,6 +34,7 @@ PROMO_LIVE = "com.dianping.live.live.mrn.MLiveMRNActivity"
 PROMO_GROUP = "com.meituan.android.mtgb.business.main.MTGMainActivity"
 PROMO_ATTRACTION = "com.meituan.traveltools.mrncontainer.HTMRNBaseActivity"
 AD_WEBVIEW = "com.ubix.ssp.open.comm.UBiXWebViewActivity"
+MARKET_AD_CARD = ["com.xiaomi.market", "com.xiaomi.market.ui.detail.AppDetailCardActivity"]
 PROMO_PORTRAIT_AD = "com.qq.e.ads.PortraitADActivity"
 PROMO_VIDEO_AD = MGAME + ".msv.page.activity.MSVPageActivity"
 PROMO_SIGMOB_AD = "com.sigmob.sdk.base.common.PortraitAdActivity"
@@ -699,9 +700,13 @@ def close_ad_webview(phone, vision, image, trace):
     elif vision.match(image, "ad_web_store", header, 0.88):
         state = "ad-web-store"
     else:
-        return False
+        body = crop(image, (80, 280, 1000, 2240))
+        white = cv2.inRange(body, (249, 249, 249), (255, 255, 255))
+        if cv2.countNonZero(white) <= white.size * 0.995:
+            return False
+        state = "ad-web-blank"
     close = vision.match(image, "ad_web_close", (150, 112, 263, 228))
-    if close is None:
+    if close is None or phone.foreground_component() != [MGAME, AD_WEBVIEW]:
         return False
     phone.tap(center(close))
     trace.record("ad_webview_closed", state=state, point=center(close))
@@ -715,6 +720,7 @@ def wait_for_page(phone, vision, wanted, timeout=10, trace=None, *, settling=Fal
     entry_failed = False
     closed_webviews = 0
     returned_from_lock = False
+    returned_from_market = False
     qqlive_return_tapped = False
     while time.monotonic() < deadline:
         try:
@@ -727,6 +733,13 @@ def wait_for_page(phone, vision, wanted, timeout=10, trace=None, *, settling=Fal
                 returned_from_lock = True
                 wanted = wanted | {"ad"}
                 deadline = time.monotonic() + timeout
+            if settling and package == MARKET_AD_CARD[0] and not returned_from_market:
+                component = phone.foreground_component()
+                if component == MARKET_AD_CARD:
+                    trace.snapshot(phone, "settling-market-card", component=component)
+                    phone.return_to_mgame()
+                    returned_from_market = True
+                    deadline = time.monotonic() + timeout
             if settling and package == "com.tencent.qqlive" and not qqlive_return_tapped:
                 qqlive_return_tapped = tap_qqlive_return(phone, vision, trace)
                 if qqlive_return_tapped:
@@ -2317,7 +2330,7 @@ def run_stages(phone, trace, task_key, visions, settled, *, foreground_games=Fal
 def resume_browsing(phone, trace):
     component = phone.foreground_component()
     package = component[0]
-    if component == WECHAT_AD or package in LANDING_APPS | GOODS_EXTERNAL_APPS | PROMO_EXTERNAL_APPS | {APP_LOCK}:
+    if component in (WECHAT_AD, MARKET_AD_CARD) or package in LANDING_APPS | GOODS_EXTERNAL_APPS | PROMO_EXTERNAL_APPS | {APP_LOCK}:
         trace.snapshot(phone, "resume-external")
         phone.return_to_mgame()
         deadline = time.monotonic() + 8
@@ -2330,7 +2343,7 @@ def resume_browsing(phone, trace):
         close_promo_live(phone, vision, trace)
         return phone.frame()
     if vision.identify(image)[0] == "unknown":
-        if close_share_dialog(phone, vision, trace, image):
+        if close_share_dialog(phone, vision, trace, image) or close_ad_webview(phone, vision, image, trace):
             pass
         elif is_ranked_promo(image, trace) or is_store_detail(image, trace):
             trace.snapshot(phone, "resume-in-app", image=image)

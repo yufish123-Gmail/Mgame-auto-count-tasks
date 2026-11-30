@@ -558,6 +558,30 @@ class AutomationTests(unittest.TestCase):
                 helper.wait_for_page(self.phone, self.vision, {"reward"}, timeout=1, trace=self.trace, settling=True)
         self.assertEqual(close.call_count, 3)
 
+    def test_blank_ad_webview_requires_a_close_match_and_stable_activity(self):
+        frame = helper.np.full((2400, 1080, 3), 255, dtype=helper.np.uint8)
+        component = [helper.MGAME, helper.AD_WEBVIEW]
+        self.phone.foreground_component.return_value = component
+        self.vision.match.side_effect = [None, None, None, None, None, (181, 150, 229, 194)]
+        self.assertFalse(helper.close_ad_webview(self.phone, self.vision, frame, self.trace))
+        self.phone.tap.assert_not_called()
+        self.assertTrue(helper.close_ad_webview(self.phone, self.vision, frame, self.trace))
+        self.phone.tap.assert_called_once_with((205, 172))
+        self.trace.record.assert_called_once_with("ad_webview_closed", state="ad-web-blank", point=(205, 172))
+
+    def test_settlement_returns_once_from_the_market_ad_card(self):
+        self.phone.frame.side_effect = [helper.ForegroundChanged(), helper.ForegroundChanged(), "reward"]
+        self.phone.foreground.return_value = helper.MARKET_AD_CARD[0]
+        self.phone.foreground_component.return_value = helper.MARKET_AD_CARD
+        with (
+            patch.object(helper, "time", Clock()),
+            patch.object(helper, "observe", return_value=("reward", None)),
+        ):
+            _, state, _ = helper.wait_for_page(self.phone, self.vision, {"reward"}, trace=self.trace, settling=True)
+        self.assertEqual(state, "reward")
+        self.phone.return_to_mgame.assert_called_once_with()
+        self.phone.tap.assert_not_called()
+
     def test_rotated_live_capture_retries_before_matching(self):
         phone = helper.Phone.__new__(helper.Phone)
         phone.adb_call = MagicMock(return_value=b"png")
