@@ -143,6 +143,20 @@ class AutomationTests(unittest.TestCase):
         self.phone.back.assert_not_called()
         self.assertEqual(clock.waits, [])
 
+    def test_game_panel_rechecks_home_tabs_when_the_first_screenshot_is_still_loading(self):
+        self.phone.foreground_component.return_value = helper.MGAME_MAIN.split("/", 1)
+        self.vision.identify.return_value = ("unknown", None)
+        self.phone.open_profile_from_main.side_effect = [False, True]
+        clock = Clock()
+        with (
+            patch.object(helper, "time", clock),
+            patch.object(helper, "wait_for_page", return_value=("task panel", "list", None)) as wait,
+        ):
+            self.assertEqual(helper.game60_panel(self.phone, self.vision, self.trace), "task panel")
+        self.assertEqual(self.phone.open_profile_from_main.call_count, 2)
+        self.assertEqual(clock.waits, [0.5])
+        wait.assert_called_once()
+
     def test_game_rechecks_the_same_row_before_replaying_in_foreground(self):
         self.trace.directory = Path("runs")
         self.phone.foreground_component.return_value = helper.MGAME_MAIN.split("/", 1)
@@ -178,6 +192,46 @@ class AutomationTests(unittest.TestCase):
                 self.trace.snapshot.assert_called_with(self.phone, "verification-required", component=component)
         self.phone.tap.assert_not_called()
         self.phone.back.assert_not_called()
+
+    def test_elephant_cancellation_only_taps_the_verified_close_control(self):
+        component = [helper.MGAME, helper.VERIFICATION_ACTIVITY]
+        self.phone.foreground_component.return_value = component
+        self.vision.match.return_value = (944, 677, 1006, 735)
+        with patch.object(helper, "game60_panel", return_value="panel"):
+            self.assertEqual(helper.close_elephant_verification(self.phone, self.vision, self.trace), "panel")
+        self.phone.tap.assert_called_once_with((975, 706))
+        self.phone.recover_mgame_main.assert_called_once_with(self.vision, self.trace)
+        self.trace.record.assert_called_once_with("elephant_verification_close_tapped", point=(975, 706))
+
+    def test_elephant_cancellation_rechecks_the_reward_without_reopening_the_row(self):
+        self.phone.foreground_component.return_value = [helper.MGAME, helper.VERIFICATION_ACTIVITY]
+        target = object()
+        pending = []
+        with (
+            patch.object(helper, "load_image", return_value=target),
+            patch.object(helper, "close_elephant_verification", return_value="panel"),
+            patch.object(helper, "scan_game60", return_value=("panel", (1000, "go", None))) as scan,
+            patch.object(helper, "tap_browse10_row") as tap,
+        ):
+            with self.assertRaises(helper.VerificationRequired):
+                helper.finish_browse10(self.phone, self.vision, self.trace, elephant_only=True, pending_verification=pending)
+        self.assertEqual(pending, [target])
+        self.assertIs(scan.call_args.kwargs["title"], target)
+        tap.assert_not_called()
+        self.trace.record.assert_called_with("elephant_unclaimed", action="go")
+
+    def test_app_jump_matches_lowercase_qq_music_label_and_claim(self):
+        image = helper.np.zeros((2400, 1080, 3), dtype=helper.np.uint8)
+        claim = (878, 820, 1024, 860)
+        image[820:860, 878:1024] = (0, 100, 230)
+        ocr = helper.json.dumps([{"text": "qq 音乐", "box": [540, 15, 620, 45]}])
+        with (
+            patch.object(helper, "read_ocr", return_value=ocr),
+            patch.object(self.vision, "match", side_effect=[claim, None]),
+        ):
+            self.assertEqual(helper.app_jump_cards(image, (180, 700, 620, 755), self.vision, self.trace, 0), {
+                "com.tencent.qqmusic": ("QQ音乐", "claim", claim),
+            })
 
     def test_game_still_foreground_after_main_recovery_gets_one_restart(self):
         clock = Clock()
@@ -582,6 +636,29 @@ class AutomationTests(unittest.TestCase):
         self.phone.return_to_mgame.assert_called_once_with()
         self.phone.tap.assert_not_called()
 
+    def test_promo_store_tab_recognition_requires_the_observed_labels(self):
+        image = helper.np.full((2400, 1080, 3), 255, dtype=helper.np.uint8)
+        with patch.object(helper, "read_ocr", side_effect=["团购 技师 评价 更多推荐", "团购 评价 推荐"]) as ocr:
+            self.assertTrue(helper.is_store_detail(image, self.trace, lower_tabs=True))
+            self.assertFalse(helper.is_store_detail(image, self.trace, lower_tabs=True))
+        self.assertEqual(ocr.call_args.args[2], "promo-store-tabs.png")
+
+    def test_promo_store_return_rechecks_the_layout_after_its_timer(self):
+        clock = Clock()
+        self.phone.foreground_component.return_value = [helper.MGAME, helper.MRN_BASE_ACTIVITY]
+        with (
+            patch.object(helper, "time", clock),
+            patch.object(helper, "observe", return_value=("unknown", None)),
+            patch.object(helper, "is_store_detail", side_effect=[True, False]) as detail,
+        ):
+            _, page, _ = helper.wait_for_page(self.phone, self.vision, {"promo_landing"}, trace=self.trace)
+            self.assertEqual(page, "promo_store")
+            with self.assertRaises(helper.LandingUnconfirmed):
+                helper.browse_promo_page(self.phone, self.vision, self.trace, page=page, seconds=5)
+        self.assertEqual(detail.call_count, 2)
+        self.assertGreaterEqual(clock.now, 7)
+        self.phone.back.assert_not_called()
+
     def test_rotated_live_capture_retries_before_matching(self):
         phone = helper.Phone.__new__(helper.Phone)
         phone.adb_call = MagicMock(return_value=b"png")
@@ -593,6 +670,16 @@ class AutomationTests(unittest.TestCase):
         self.assertEqual(phone.adb_call.call_count, 2)
         with patch.object(helper, "decode", return_value=landscape):
             self.assertIs(phone.capture(calibrated=False), landscape)
+
+    def test_foreground_read_probes_usb_after_a_partial_adb_result(self):
+        phone = helper.Phone.__new__(helper.Phone)
+        phone.adb_call = MagicMock(side_effect=[helper.Stop("partial activity listing"), helper.DeviceDisconnected("gone")])
+        with self.assertRaises(helper.DeviceDisconnected):
+            phone.foreground_component()
+        self.assertEqual(phone.adb_call.call_args.args, ("get-state",))
+        phone.adb_call.side_effect = [helper.Stop("partial activity listing"), b"device"]
+        with self.assertRaises(helper.CaptureUnavailable):
+            phone.foreground_component()
 
     def test_reward_count_rechecks_a_number_missing_digits(self):
         image = object()

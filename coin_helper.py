@@ -24,6 +24,7 @@ MGAME = "com.sankuai.meituan"
 MGAME_MAIN = MGAME + "/com.meituan.android.pt.homepage.activity.MainActivity"
 APP_LOCK = "com.miui.securitycenter"
 PROMO_ACTIVITY = "com.meituan.android.knb.core.StandardKnbActivity"
+MRN_BASE_ACTIVITY = "com.meituan.android.mrn.container.MRNBaseActivity"
 PROMO_SEARCH = MGAME + ".search.result.SearchResultActivity"
 PROMO_WEBVIEW = "com.sankuai.titans.adapter.mtapp.KNBWebViewActivity"
 VERIFICATION_ACTIVITY = "com.meituan.android.yoda.activity.YodaRouterTransparentActivity"
@@ -207,13 +208,26 @@ class Phone:
                 if self.adb_call("get-state").strip() == b"device":
                     self.foreground_component()
                     return
-            except DeviceDisconnected:
+            except (DeviceDisconnected, CaptureUnavailable):
                 pass
             time.sleep(1)
         raise DeviceDisconnected("USB 调试连接未恢复，请重新连接并授权原手机。")
 
     def foreground_component(self):
-        output = self.adb_call("shell", "dumpsys", "activity", "activities").decode(errors="replace")
+        try:
+            output = self.adb_call(
+                "shell", "dumpsys activity activities | grep -E 'topResumedActivity=|mResumedActivity:' || [ $? -eq 1 ]",
+            ).decode(errors="replace")
+        except DeviceDisconnected:
+            raise
+        except Stop as exc:
+            try:
+                self.adb_call("get-state")
+            except DeviceDisconnected:
+                raise
+            except Stop:
+                pass
+            raise CaptureUnavailable("ADB 前台状态读取中断，等待重新核对手机画面。") from exc
         match = re.search(r"(?:topResumedActivity=|mResumedActivity:).*?\s([\w.]+/[\w.$]+)", output)
         if not match:
             return None, None
@@ -785,6 +799,8 @@ def wait_for_page(phone, vision, wanted, timeout=10, trace=None, *, settling=Fal
                 image, "promo_attraction", (22, 975, 276, 1050)
             ):
                 return image, "promo_attraction", None
+            elif trace and component == [MGAME, MRN_BASE_ACTIVITY] and is_store_detail(image, trace, lower_tabs=True):
+                return image, "promo_store", None
             elif component[0] == MGAME and is_ranked_promo(image, trace):
                 return image, "promo_rank", None
         if state in wanted:
@@ -1004,7 +1020,7 @@ def browse_one(phone, vision, trace, before, progress):
     if landing is not None:
         trace.snapshot(phone, state, image=landing)
     locked = False
-    if state in {"promo_landing", "promo_travel", "promo_live", "promo_farm", "promo_attraction", "promo_rank", "promo_lowprice"}:
+    if state in {"promo_landing", "promo_travel", "promo_live", "promo_farm", "promo_attraction", "promo_rank", "promo_lowprice", "promo_store"}:
         browse_promo_page(phone, vision, trace, page=state, seconds=seconds)
     elif state == "promo_external":
         locked = browse_external(phone, vision, trace, seconds=seconds)
@@ -1087,7 +1103,7 @@ def browse_promo_page(phone, vision, trace, *, page="promo_landing", seconds=Non
     activity = {
         "promo_travel": PROMO_WEBVIEW, "promo_live": PROMO_LIVE, "promo_farm": GAME_ACTIVITY,
         "promo_attraction": PROMO_ATTRACTION,
-        "promo_lowprice": PROMO_WEBVIEW,
+        "promo_lowprice": PROMO_WEBVIEW, "promo_store": MRN_BASE_ACTIVITY,
     }.get(page)
     if page == "promo_rank":
         activity = phone.foreground_component()[1]
@@ -1108,6 +1124,11 @@ def browse_promo_page(phone, vision, trace, *, page="promo_landing", seconds=Non
                 raise LandingUnconfirmed("计时结束时无法确认境外酒店活动页。")
             if page == "promo_rank" and not is_ranked_promo(phone.frame(), trace):
                 raise LandingUnconfirmed("计时结束时无法确认活动榜单。")
+            if page == "promo_store" and (
+                not is_store_detail(phone.frame(), trace, lower_tabs=True)
+                or phone.foreground_component() != [MGAME, MRN_BASE_ACTIVITY]
+            ):
+                raise LandingUnconfirmed("计时结束时无法确认优惠活动店铺页。")
             if page == "promo_live":
                 close_promo_live(phone, vision, trace)
             elif page == "promo_farm":
@@ -1269,6 +1290,7 @@ def game60_rows(vision, image):
 
 
 TIMED_SECONDS = {"browse10": 10, "play20": 20, "listen30": 30, "watch60": 60}
+ELEPHANT_TASK = "小象超市专属福利"
 TIMED_LABELS = {
     "browse10": "浏览 10 秒得闪电奖励",
     "play20": "玩 20 秒得闪电奖励",
@@ -1393,11 +1415,16 @@ def game60_panel(phone, vision, trace):
     rewards = {"reward", "reward_final"}
     entrance = {"profile", "coins"} | listing
     image, state = None, "unknown"
-    if phone.foreground_component() == MGAME_MAIN.split("/", 1):
+    main = MGAME_MAIN.split("/", 1)
+    home_deadline = time.monotonic() + 4
+    while phone.foreground_component() == main:
         image = phone.frame()
         state, _ = vision.identify(image)
-        if state == "unknown":
-            phone.open_profile_from_main(image, trace)
+        if state != "unknown" or phone.open_profile_from_main(image, trace):
+            break
+        if time.monotonic() >= home_deadline:
+            raise LandingUnconfirmed("回到首页后未确认「我的」底栏入口。")
+        time.sleep(0.5)
     if state not in entrance | rewards:
         image, state, _ = wait_for_page(phone, vision, entrance | rewards, timeout=15)
     if state in rewards:
@@ -1669,14 +1696,17 @@ def finish_games(phone, vision, trace, *, foreground=False):
     raise Stop("达到单次执行上限。")
 
 
-def is_store_detail(image, trace):
+def is_store_detail(image, trace, *, lower_tabs=False):
     # Store headers wrap differently, moving the same navigation labels vertically.
-    tabs = crop(image, (24, 1200, 710, 1500))
+    region = (24, 1930, 700, 2035) if lower_tabs else (24, 1200, 710, 1500)
+    tabs = crop(image, region)
     gray = cv2.cvtColor(tabs, cv2.COLOR_BGR2GRAY)
     if np.mean(gray > 185) < 0.65:
         return False
-    labels = re.sub(r"\s+", "", read_ocr(trace, tabs, "browse-store-tabs.png", reuse=True))
-    return all(label in labels for label in ("团购", "评价", "推荐"))
+    filename = "promo-store-tabs.png" if lower_tabs else "browse-store-tabs.png"
+    labels = re.sub(r"\s+", "", read_ocr(trace, tabs, filename, reuse=True))
+    expected = ("团购", "技师", "评价", "更多推荐") if lower_tabs else ("团购", "评价", "推荐")
+    return all(label in labels for label in expected)
 
 
 def close_share_dialog(phone, vision, trace, image):
@@ -1690,7 +1720,28 @@ def close_share_dialog(phone, vision, trace, image):
     return True
 
 
-def browse10_landing(phone, vision, trace):
+def is_elephant_page(image, trace):
+    title = read_ocr(trace, crop(image, (290, 120, 795, 215)), "elephant-page-title.png", reuse=True)
+    return re.sub(r"\s+", "", title) in {ELEPHANT_TASK, "小象超市福利专区"}
+
+
+def close_elephant_verification(phone, vision, trace):
+    component = phone.foreground_component()
+    if component[0] != MGAME or component[1] not in BROWSE_VERIFICATION_ACTIVITIES:
+        raise VerificationRequired("验证页已变化，无法确认关闭键。")
+    image = phone.frame()
+    close = vision.match(image, "elephant_verification_close", (934, 665, 1020, 750), 0.94)
+    if phone.foreground_component() != component:
+        raise VerificationRequired("验证页已变化，未发送关闭点击。")
+    trace.snapshot(phone, "elephant-before-close", image=image, component=component)
+    if close is not None:
+        phone.tap(center(close))
+        trace.record("elephant_verification_close_tapped", point=center(close))
+    phone.recover_mgame_main(vision, trace)
+    return game60_panel(phone, vision, trace)
+
+
+def browse10_landing(phone, vision, trace, *, elephant_only=False):
     deadline = time.monotonic() + 18
     while time.monotonic() < deadline:
         component = phone.foreground_component()
@@ -1706,27 +1757,36 @@ def browse10_landing(phone, vision, trace):
                 continue
             if close_share_dialog(phone, vision, trace, image):
                 raise LandingUnconfirmed("浏览按钮点击后出现分享浮层，已关闭。")
-            monthly = vision.match(image, "browse10_month", (52, 505, 540, 706))
-            review = component == [MGAME, PROMO_ACTIVITY] and vision.match(
+            monthly = not elephant_only and vision.match(image, "browse10_month", (52, 505, 540, 706))
+            review = not elephant_only and component == [MGAME, PROMO_ACTIVITY] and vision.match(
                 image, "browse10_review", (380, 122, 710, 216)
             )
-            if (monthly or review or vision.identify(image)[0] == "promo_landing"
-                or (component == [MGAME, PROMO_GROUP]
-                    and vision.match(image, "promo_group_home", (80, 115, 550, 210)))
-                or (component == [MGAME, "com.meituan.android.mrn.container.MRNBaseActivity"]
-                    and is_store_detail(image, trace))
-                or component == [MGAME, MGAME + ".msv.page.activity.MSVPageActivity"]
-                or (component == [MGAME, "com.meituan.msc.modules.container.MSCActivity"]
-                    and vision.match(image, "browse10_merchant", (398, 120, 690, 212)))
-                or (component == [MGAME, PROMO_WEBVIEW]
-                    and vision.match(image, "browse10_wallet", (79, 120, 416, 212)))
-                or vision.match(image, "browse10_group", (80, 103, 287, 195))):
+            if elephant_only:
+                body = image[245:1700:16, 80:1000:16]
+                recognized = (component == [MGAME, PROMO_ACTIVITY] and is_elephant_page(image, trace)
+                              and np.mean(body.min(axis=2) < 243) > 0.04)
+            else:
+                recognized = (
+                    monthly or review or vision.identify(image)[0] == "promo_landing"
+                    or (component == [MGAME, PROMO_GROUP]
+                        and vision.match(image, "promo_group_home", (80, 115, 550, 210)))
+                    or (component == [MGAME, MRN_BASE_ACTIVITY] and is_store_detail(image, trace))
+                    or component == [MGAME, MGAME + ".msv.page.activity.MSVPageActivity"]
+                    or (component == [MGAME, "com.meituan.msc.modules.container.MSCActivity"]
+                        and vision.match(image, "browse10_merchant", (398, 120, 690, 212)))
+                    or (component == [MGAME, PROMO_WEBVIEW]
+                        and vision.match(image, "browse10_wallet", (79, 120, 416, 212)))
+                    or vision.match(image, "browse10_group", (80, 103, 287, 195))
+                )
+            if recognized:
                 trace.record("browse10_landing", activity=component[1], seconds=12)
                 deadline = time.monotonic() + 12
                 trace.snapshot(phone, "browse-landing", image=image, component=component)
                 time.sleep(max(0, deadline - time.monotonic()))
                 if phone.foreground_component() != component:
                     raise Stop("浏览过程中页面已切换，未确认本轮。")
+                if elephant_only and (not is_elephant_page(phone.frame(), trace) or phone.foreground_component() != component):
+                    raise Stop("计时结束时未核对到小象超市福利页面。")
                 if monthly:
                     leave_browse10_month(phone, vision, trace)
                 else:
@@ -1955,13 +2015,21 @@ def leave_novel_audio(phone, vision):
     raise Stop("未能确认小说章节预览或书库的返回入口。")
 
 
-def finish_browse10(phone, vision, trace, rule="browse10", *, continue_after_verification=False, pending_verification=None):
+def finish_browse10(phone, vision, trace, rule="browse10", *, continue_after_verification=False,
+                    pending_verification=None, elephant_only=False):
     if rule == "listen30":
         ad_seen = close_novel_ad(phone, vision, trace)
         if ad_seen and phone.foreground_component() == [MGAME, MGAME + ".msv.page.activity.MSVPageActivity"]:
             phone.recover_mgame_main(vision, trace)
-    component = phone.foreground_component() if rule in TIMED_PLAYERS else None
-    if rule in TIMED_PLAYERS and component in [[MGAME, activity] for activity in TIMED_PLAYERS[rule]]:
+    component = phone.foreground_component() if elephant_only or rule in TIMED_PLAYERS else None
+    target = load_image(ASSETS / "browse10_elephant.png") if elephant_only else None
+    pending = [] if pending_verification is None else pending_verification
+    if elephant_only and component[0] == MGAME and component[1] in BROWSE_VERIFICATION_ACTIVITIES:
+        pending.append(target)
+        image = close_elephant_verification(phone, vision, trace)
+    elif elephant_only and component == [MGAME, PROMO_ACTIVITY] and is_elephant_page(phone.frame(), trace):
+        image = browse10_landing(phone, vision, trace, elephant_only=True)
+    elif rule in TIMED_PLAYERS and component in [[MGAME, activity] for activity in TIMED_PLAYERS[rule]]:
         image = timed_media(phone, vision, trace, rule)
     else:
         if rule == "browse10":
@@ -1979,15 +2047,21 @@ def finish_browse10(phone, vision, trace, rule="browse10", *, continue_after_ver
             leave_drama(phone)
         image = game60_panel(phone, vision, trace)
     completed = []
-    pending = [] if pending_verification is None else pending_verification
     launch_failures = 0
     moved_attempts = 0
     for index in range(20):
-        image, row = scan_game60(phone, vision, image, "either", rule=rule, exclude=completed, exclude_go=tuple(pending))
+        image, row = scan_game60(phone, vision, image, "either", title=target, rule=rule,
+                                 exclude=completed, exclude_go=() if elephant_only else tuple(pending))
+        if elephant_only and pending and (row is None or row[1] != "claim"):
+            trace.snapshot(phone, "elephant-unclaimed", image=image)
+            trace.record("elephant_unclaimed", action=row[1] if row else None)
+            raise VerificationRequired(f"已返回任务列表，「{ELEPHANT_TASK}」的 +2 尚未可领取。")
         if row is None:
             if pending:
                 trace.record("timed_verification_pending", rule=rule, confirmed=len(completed), pending=len(pending))
                 raise VerificationRequired(f"本次完成 {len(completed)} 项，仍有 {len(pending)} 项需要在手机上验证。")
+            if elephant_only:
+                raise Stop(f"未找到可执行或可领奖的「{ELEPHANT_TASK}」浏览项。")
             trace.record("timed_no_remaining", rule=rule, confirmed=len(completed))
             print(f"已扫到列表底部，本次完成 {len(completed)} 项 {TIMED_SECONDS[rule]} 秒任务。", flush=True)
             return
@@ -1997,11 +2071,13 @@ def finish_browse10(phone, vision, trace, rule="browse10", *, continue_after_ver
             pending_claim = next((i for i, saved in enumerate(pending) if matches_browse10(image, y, saved)), None)
         icon = browse10_key(image, y).copy()
         reward = browse10_reward(image, y, vision, trace, rule)
+        if elephant_only and reward != 2:
+            raise Stop(f"未核对到「{ELEPHANT_TASK}」的 +2 浏览奖励。")
         try:
             before = tap_browse10_row(phone, vision, trace, icon, action, reward, rule)
             if action == "go":
                 if rule == "browse10":
-                    image = browse10_landing(phone, vision, trace)
+                    image = browse10_landing(phone, vision, trace, elephant_only=elephant_only)
                 elif rule == "play20":
                     image = play_game60(phone, vision, trace, seconds=22)
                 else:
@@ -2017,6 +2093,9 @@ def finish_browse10(phone, vision, trace, rule="browse10", *, continue_after_ver
             filename = f"browse10-verification-row-{datetime.now():%H%M%S-%f}.png"
             save_image(trace.directory / filename, icon)
             trace.record("timed_verification_deferred", rule=rule, reward=reward, file=filename)
+            if elephant_only:
+                image = close_elephant_verification(phone, vision, trace)
+                continue
             if not continue_after_verification:
                 raise
             print("该浏览项需要人工验证，先核对同阶段其他任务。", flush=True)
@@ -2049,6 +2128,8 @@ def finish_browse10(phone, vision, trace, rule="browse10", *, continue_after_ver
         trace.record("timed_confirmed", rule=rule, before=before, after=after, reward=reward)
         trace.snapshot(phone, rule + "-reward", image=image)
         print(f"计时任务奖励已到账 +{reward}（{before} → {after}）。", flush=True)
+        if elephant_only:
+            return
     raise Stop("达到浏览任务的单次执行上限。")
 
 
@@ -2114,9 +2195,9 @@ def app_jump_cards(image, title, vision, trace, index):
     result = read_ocr(trace, crop(image, area), f"app-jump-cards-{index}.png", layout=True)
     cards = {}
     for line in json.loads(result):
-        label = re.sub(r"\s+", "", line["text"])
+        label = re.sub(r"\s+", "", line["text"]).casefold()
         for name, package in APP_JUMP_TARGETS.items():
-            if name not in label and not (name == "猫耳FM" and "猫FM" in label):
+            if name.casefold() not in label and not (name == "猫耳FM" and "猫fm" in label):
                 continue
             x, y = (round(value) for value in line["box"][:2])
             left = 454 if x + area[0] < 620 else 876
@@ -2250,6 +2331,8 @@ def run_stages(phone, trace, task_key, visions, settled, *, foreground_games=Fal
             stages.append((rule, label, Vision(TASKS[2])))
     if task_key == "appjump":
         stages.append(("appjump", "跳转登录 APP 领奖励", Vision()))
+    if task_key == "elephant":
+        stages.append(("elephant", f"{ELEPHANT_TASK}浏览 +2", Vision(TASKS[2])))
 
     deferred_promo = False
     deferred_verification = False
@@ -2271,6 +2354,9 @@ def run_stages(phone, trace, task_key, visions, settled, *, foreground_games=Fal
                         finish_games(phone, vision, trace, foreground=foreground_games)
                     elif key == "appjump":
                         finish_app_jump(phone, vision, trace, app_jump_attempted)
+                    elif key == "elephant":
+                        finish_browse10(phone, vision, trace, elephant_only=True,
+                                        pending_verification=pending_browse_verification)
                     elif key in TIMED_SECONDS:
                         finish_browse10(
                             phone, vision, trace, key,
@@ -2410,7 +2496,7 @@ def main():
     mode.add_argument("--return-mgame", action="store_true", help="从手机桌面和最近任务返回Mgame主界面")
     mode.add_argument("--open-game-center", action="store_true", help="返回并通过游戏中心链接进入首页")
     parser.add_argument("--serial", help="ADB USB 真机序列号，省略时选择唯一已授权的真机")
-    parser.add_argument("--task", choices=("all", *(task.key for task in TASKS), "games", *TIMED_SECONDS, "timed", "appjump"), default="all")
+    parser.add_argument("--task", choices=("all", *(task.key for task in TASKS), "games", *TIMED_SECONDS, "timed", "appjump", "elephant"), default="all")
     args = parser.parse_args()
 
     trace = None
@@ -2471,11 +2557,16 @@ def main():
                     completed = app_jump_progress(image, title, trace, 0)
                     print(f"当前跳转登录 APP 进度 {completed}/8。")
                     return 0
-                if args.task in {"games", *TIMED_SECONDS, "timed"}:
+                if args.task in {"games", *TIMED_SECONDS, "timed", "elephant"}:
                     vision = Vision()
-                    rules = ("play20", "listen30", "watch60") if args.task == "timed" else (args.task,)
+                    rules = ("play20", "listen30", "watch60") if args.task == "timed" else (
+                        "browse10" if args.task == "elephant" else args.task,
+                    )
                     matches = (list(game60_rows(vision, image)) if args.task == "games" else
                                [row for rule in rules for row in browse10_rows(vision, image, rule)])
+                    if args.task == "elephant":
+                        title = load_image(ASSETS / "browse10_elephant.png")
+                        matches = [row for row in matches if matches_browse10(image, row[0], title)]
                     for y, action, box in matches:
                         save_image(trace.directory / f"{args.task}-preview-{y}-{action}.png",
                                    crop(image, (26, y - 81, 1045, y + 62)))
