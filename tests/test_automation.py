@@ -1,4 +1,5 @@
 import unittest
+import json
 from pathlib import Path
 from subprocess import CompletedProcess
 from unittest.mock import MagicMock, patch
@@ -79,6 +80,61 @@ class AutomationTests(unittest.TestCase):
             self.assertTrue(helper.is_game_center(frame, self.trace))
             self.assertFalse(helper.is_game_center(frame, self.trace))
             self.assertFalse(helper.is_game_center(frame, self.trace))
+
+    def test_resume_recovers_only_from_recognized_exchange_store(self):
+        frame = helper.np.zeros((2400, 1080, 3), dtype=helper.np.uint8)
+        home = object()
+        for activity, labels, should_recover in (
+            (helper.MSC_ACTIVITY, "兑换记录  我能兑换的\n价格排序", True),
+            (helper.MSC_ACTIVITY, "兑换记录  价格排序", False),
+            ("other.Activity", "兑换记录 我能兑换的 价格排序", False),
+        ):
+            with self.subTest(activity=activity, labels=labels):
+                phone = MagicMock()
+                phone.foreground_component.return_value = [helper.MGAME, activity]
+                phone.frame.side_effect = [frame, home]
+                with (
+                    patch.object(helper, "Vision", return_value=self.vision),
+                    patch.object(helper, "close_share_dialog", return_value=False),
+                    patch.object(helper, "close_ad_webview", return_value=False),
+                    patch.object(helper, "is_ranked_promo", return_value=False),
+                    patch.object(helper, "is_store_detail", return_value=False),
+                    patch.object(helper, "read_ocr", return_value=labels),
+                    patch.object(helper, "time", Clock()),
+                ):
+                    self.vision.identify.return_value = ("unknown", None)
+                    resumed = helper.resume_browsing(phone, self.trace)
+                if should_recover:
+                    self.assertIs(resumed, home)
+                    phone.recover_mgame_main.assert_called_once_with(self.vision, self.trace)
+                else:
+                    self.assertIs(resumed, frame)
+                    phone.recover_mgame_main.assert_not_called()
+                phone.tap.assert_not_called()
+
+    def test_app_start_prompt_declines_only_the_recognized_system_dialog(self):
+        image = helper.np.zeros((2400, 1080, 3), dtype=helper.np.uint8)
+        labels = [
+            {"text": "启 动 应 用", "box": [357, 75, 550, 122]},
+            {"text": "始 终 允 许", "box": [591, 415, 775, 461]},
+            {"text": "拒 绝", "box": [181, 415, 271, 459]},
+        ]
+        unexpected = [helper.APP_LOCK, "other.Activity"]
+        for ocr, component, should_decline in (
+            (labels, helper.APP_START_PROMPT, True),
+            (labels[:2], helper.APP_START_PROMPT, False),
+            (labels, unexpected, False),
+        ):
+            with self.subTest(ocr=ocr, component=component):
+                phone = MagicMock()
+                phone.capture.return_value = image
+                phone.foreground_component.side_effect = [helper.APP_START_PROMPT, component]
+                with patch.object(helper, "read_ocr", return_value=json.dumps(ocr)):
+                    self.assertEqual(helper.dismiss_app_start_prompt(phone, self.trace), should_decline)
+                if should_decline:
+                    phone.adb_call.assert_called_once_with("shell", "input", "tap", "311", "2187")
+                else:
+                    phone.adb_call.assert_not_called()
 
     def test_reward_progress_is_rechecked_before_another_ad_is_opened(self):
         frame = object()
@@ -165,6 +221,30 @@ class AutomationTests(unittest.TestCase):
         self.trace.record.assert_called_once_with("game60_return_via_main")
         self.phone.back.assert_not_called()
         self.assertEqual(clock.waits, [])
+
+    def test_game_return_shortens_the_wait_only_for_a_clear_exit_capsule(self):
+        self.phone.foreground_component.return_value = [helper.MGAME, helper.GAME_ACTIVITY]
+        self.vision.identify.return_value = ("unknown", None)
+        capsule = (950, 62, 1026, 140)
+
+        for clear in (True, False):
+            with self.subTest(clear=clear):
+                clock = Clock()
+                self.phone.reset_mock()
+
+                def match(_image, name, _region, threshold):
+                    if name == "game60_exit_capsule" and (clear or threshold == 0.90):
+                        return capsule
+                    return None
+
+                self.vision.match.side_effect = match
+                with patch.object(helper, "time", clock), patch.object(
+                    helper, "wait_for_page", return_value=(object(), "list", None)
+                ):
+                    helper.return_game60_panel(self.phone, self.vision, self.trace)
+                self.phone.back.assert_called_once_with()
+                self.phone.tap.assert_called_once_with((988, 101))
+                self.assertEqual(clock.now, 3 if clear else 6)
 
     def test_game_panel_rechecks_home_tabs_when_the_first_screenshot_is_still_loading(self):
         self.phone.foreground_component.return_value = helper.MGAME_MAIN.split("/", 1)
@@ -576,17 +656,27 @@ class AutomationTests(unittest.TestCase):
             with self.assertRaises(helper.CountUnreadable):
                 helper.app_jump_progress(image, (15, 25, 100, 75), self.trace, 2)
 
-    def test_app_jump_waits_for_shuqi_startup_ad_then_counts_ten_seconds(self):
-        clock = Clock()
+    def test_app_jump_waits_for_shuqi_startup_then_counts_ten_seconds(self):
         package = helper.APP_JUMP_TARGETS["书旗小说"]
-        self.phone.foreground.side_effect = lambda: helper.MGAME if self.phone.adb_call.called else package
-        self.vision.match.side_effect = [(376, 2095, 705, 2179), None, None]
-        with patch.object(helper, "time", clock), patch.object(helper, "Vision", return_value=self.vision):
-            self.assertTrue(helper.visit_app_jump(self.phone, self.trace, package))
-        self.assertGreaterEqual(clock.now, 20)
-        self.assertLess(clock.now, 22)
-        self.trace.record.assert_any_call("app_jump_waiting_for_startup", package=package)
-        self.phone.adb_call.assert_called_once_with("shell", "input", "keyevent", "KEYCODE_BACK")
+        loaded = helper.np.full((2400, 1080, 3), 255, dtype=helper.np.uint8)
+        black = helper.np.zeros_like(loaded)
+        for startup, state, matches in (
+            (loaded, "app-jump-startup-ad", [(376, 2095, 705, 2179), None, None]),
+            (black, "app-jump-startup-blank", [None, None]),
+        ):
+            with self.subTest(state=state):
+                clock = Clock()
+                self.phone.reset_mock()
+                self.phone.foreground.side_effect = lambda: helper.MGAME if self.phone.adb_call.called else package
+                self.phone.capture.side_effect = [startup, loaded, loaded]
+                self.vision.match.side_effect = matches
+                with patch.object(helper, "time", clock), patch.object(helper, "Vision", return_value=self.vision):
+                    self.assertTrue(helper.visit_app_jump(self.phone, self.trace, package))
+                self.assertGreaterEqual(clock.now, 20)
+                self.assertLess(clock.now, 22)
+                self.trace.record.assert_any_call("app_jump_waiting_for_startup", package=package)
+                self.assertIn(state, [call.args[1] for call in self.trace.snapshot.call_args_list])
+                self.phone.adb_call.assert_called_once_with("shell", "input", "keyevent", "KEYCODE_BACK")
 
     def test_app_jump_rechecks_before_stopping_for_a_delayed_claim(self):
         clock = Clock()

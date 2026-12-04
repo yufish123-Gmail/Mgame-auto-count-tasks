@@ -23,8 +23,10 @@ ASSETS = ROOT / "templates"
 MGAME = "com.sankuai.meituan"
 MGAME_MAIN = MGAME + "/com.meituan.android.pt.homepage.activity.MainActivity"
 APP_LOCK = "com.miui.securitycenter"
+APP_START_PROMPT = [APP_LOCK, "com.miui.wakepath.ui.ConfirmStartActivity"]
 PROMO_ACTIVITY = "com.meituan.android.knb.core.StandardKnbActivity"
 MRN_BASE_ACTIVITY = "com.meituan.android.mrn.container.MRNBaseActivity"
+MSC_ACTIVITY = "com.meituan.msc.modules.container.MSCActivity"
 PROMO_SEARCH = MGAME + ".search.result.SearchResultActivity"
 PROMO_WEBVIEW = "com.sankuai.titans.adapter.mtapp.KNBWebViewActivity"
 VERIFICATION_ACTIVITY = "com.meituan.android.yoda.activity.YodaRouterTransparentActivity"
@@ -729,6 +731,30 @@ def close_ad_webview(phone, vision, image, trace):
     return True
 
 
+def dismiss_app_start_prompt(phone, trace):
+    if not trace or phone.foreground_component() != APP_START_PROMPT:
+        return False
+    try:
+        image = phone.capture()
+    except CaptureUnavailable:
+        return False
+    left, top, right, bottom = (85, 1750, 1000, 2275)
+    result = read_ocr(trace, crop(image, (left, top, right, bottom)), "app-start-prompt.png", layout=True)
+    lines = [(re.sub(r"\s+", "", line["text"]), line["box"]) for line in json.loads(result)]
+    labels = {label for label, _ in lines}
+    deny_buttons = [box for label, box in lines if label == "拒绝"]
+    if not {"启动应用", "始终允许"} <= labels or len(deny_buttons) != 1:
+        return False
+    if phone.foreground_component() != APP_START_PROMPT:
+        return False
+    x, y = center(tuple(round(value) for value in deny_buttons[0]))
+    point = (left + x, top + y)
+    phone.adb_call("shell", "input", "tap", *map(str, point))
+    trace.snapshot(phone, "app-start-declined", image=image, component=APP_START_PROMPT)
+    trace.record("app_start_declined", point=point)
+    return True
+
+
 def wait_for_page(phone, vision, wanted, timeout=10, trace=None, *, settling=False):
     deadline = time.monotonic() + timeout
     state = "unknown"
@@ -744,7 +770,8 @@ def wait_for_page(phone, vision, wanted, timeout=10, trace=None, *, settling=Fal
             package = phone.foreground()
             if settling and package == APP_LOCK and not returned_from_lock:
                 trace.snapshot(phone, "settling-app-lock")
-                phone.return_to_mgame()
+                if not dismiss_app_start_prompt(phone, trace):
+                    phone.return_to_mgame()
                 returned_from_lock = True
                 wanted = wanted | {"ad"}
                 deadline = time.monotonic() + timeout
@@ -1002,6 +1029,8 @@ def browse_external(phone, vision, trace, *, seconds=None, unlock_timeout=0):
             raise LandingUnconfirmed("计时结束时广告落地页不在前台。")
     if package == APP_LOCK:
         trace.record("app_lock_return")
+        if dismiss_app_start_prompt(phone, trace):
+            return True
     elif package == "com.tencent.qqlive" and tap_qqlive_return(phone, vision, trace):
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline:
@@ -1624,8 +1653,11 @@ def play_game60(phone, vision, trace, seconds=GAME_WAIT_SECONDS, *, foreground=F
 def return_game60_panel(phone, vision, trace):
     listing = {"list", "task", "task_unavailable"}
     main = MGAME_MAIN.split("/", 1)
+    game = [MGAME, GAME_ACTIVITY]
+    capsule_region = (925, 25, 1079, 175)
     deadline = time.monotonic() + 18
-    back_sent = False
+    back_sent_at = None
+    button = None
     while time.monotonic() < deadline:
         component = phone.foreground_component()
         if component[0] == MGAME:
@@ -1645,32 +1677,37 @@ def return_game60_panel(phone, vision, trace):
                 return game60_panel(phone, vision, trace)
             if component == [MGAME, GAME_AD_COMPACT]:
                 raise Stop("切回后仍显示飞猪插屏。")
-            if (component == [MGAME, GAME_ACTIVITY] and
+            if (component == game and
                 vision.match(image, "game60_update_prompt", (140, 1020, 950, 1220), 0.92)):
                 raise Stop("游戏显示更新提示，改从Mgame主界面恢复。")
-            if not back_sent and component in GAME_COMPONENTS and phone.foreground_component() == component:
+            if back_sent_at is None and component in GAME_COMPONENTS and phone.foreground_component() == component:
                 phone.back()
                 trace.record("game60_back", activity=component[1])
-                back_sent = True
-                deadline = min(deadline, time.monotonic() + 6)
+                back_sent_at = time.monotonic()
+                deadline = min(deadline, back_sent_at + 6)
+            elif component == game and back_sent_at is not None and time.monotonic() - back_sent_at >= 3:
+                button = vision.match(image, "game60_exit_capsule", capsule_region, 0.93)
+                if button:
+                    break
         time.sleep(0.5)
 
     # Some game containers and interstitials ignore Android Back.
-    component = phone.foreground_component()
-    if component in GAME60_AD_COMPONENTS:
-        leave_game60_ad(phone, vision, trace)
-    if phone.foreground_component() != [MGAME, GAME_ACTIVITY]:
-        raise Stop("切回Mgame后未能返回游戏任务列表。")
-    image = phone.frame()
-    button = (vision.match(image, "game60_exit", (925, 25, 1079, 210), 0.88)
-              or vision.match(image, "game60_exit_capsule", (925, 25, 1079, 175), 0.90))
-    if not button:
-        raise Stop("未识别到小游戏的退出按钮。")
-    if phone.foreground_component() != [MGAME, GAME_ACTIVITY]:
+    if button is None:
+        component = phone.foreground_component()
+        if component in GAME60_AD_COMPONENTS:
+            leave_game60_ad(phone, vision, trace)
+        if phone.foreground_component() != game:
+            raise Stop("切回Mgame后未能返回游戏任务列表。")
+        image = phone.frame()
+        button = (vision.match(image, "game60_exit", (925, 25, 1079, 210), 0.88)
+                  or vision.match(image, "game60_exit_capsule", capsule_region, 0.90))
+        if not button:
+            raise Stop("未识别到小游戏的退出按钮。")
+    if phone.foreground_component() != game:
         return game60_panel(phone, vision, trace)
     phone.tap(center(button))
     trace.record("game60_exit_tap", point=center(button))
-    trace.snapshot(phone, "game-exit-control", image=image, component=[MGAME, GAME_ACTIVITY])
+    trace.snapshot(phone, "game-exit-control", image=image, component=game)
     image, _, _ = wait_for_page(phone, vision, listing, timeout=8)
     trace.record("game60_return")
     return image
@@ -1821,7 +1858,7 @@ def browse10_landing(phone, vision, trace, *, elephant_only=False):
                         and vision.match(image, "promo_group_home", (80, 115, 550, 210)))
                     or (component == [MGAME, MRN_BASE_ACTIVITY] and is_store_detail(image, trace))
                     or component == [MGAME, MGAME + ".msv.page.activity.MSVPageActivity"]
-                    or (component == [MGAME, "com.meituan.msc.modules.container.MSCActivity"]
+                    or (component == [MGAME, MSC_ACTIVITY]
                         and vision.match(image, "browse10_merchant", (398, 120, 690, 212)))
                     or (component == [MGAME, PROMO_WEBVIEW]
                         and vision.match(image, "browse10_wallet", (79, 120, 416, 212)))
@@ -2282,6 +2319,7 @@ def visit_app_jump(phone, trace, package):
     elapsed = False
     shuqi_vision = Vision() if package == APP_JUMP_TARGETS["书旗小说"] else None
     waiting_for_startup = False
+    image = None
     while time.monotonic() < deadline:
         foreground = phone.foreground()
         if foreground == APP_LOCK:
@@ -2297,9 +2335,11 @@ def visit_app_jump(phone, trace, package):
                 trace.record("app_jump_opened", package=package)
             if shuqi_vision and (waiting_for_startup or now - since >= APP_JUMP_WAIT_SECONDS):
                 image = phone.capture()
-                if shuqi_vision.match(image, "app_jump_shuqi_startup", (322, 2045, 756, 2240), 0.91):
+                body = image[190:2160:16, 80:1000:16]
+                blank = np.mean(np.max(body, axis=2) < 20) >= 0.98
+                if blank or shuqi_vision.match(image, "app_jump_shuqi_startup", (322, 2045, 756, 2240), 0.91):
                     if not waiting_for_startup:
-                        trace.snapshot(phone, "app-jump-startup-ad", image=image)
+                        trace.snapshot(phone, "app-jump-startup-blank" if blank else "app-jump-startup-ad", image=image)
                         trace.record("app_jump_waiting_for_startup", package=package)
                     waiting_for_startup = True
                     time.sleep(0.55)
@@ -2311,7 +2351,7 @@ def visit_app_jump(phone, trace, package):
             if now - since >= APP_JUMP_WAIT_SECONDS:
                 elapsed = True
                 trace.record("app_jump_visit_elapsed", package=package, seconds=APP_JUMP_WAIT_SECONDS)
-                trace.snapshot(phone, "app-jump-after-wait")
+                trace.snapshot(phone, "app-jump-after-wait", image=image)
                 if phone.foreground() != package:
                     break
                 phone.adb_call("shell", "input", "keyevent", "KEYCODE_BACK")
@@ -2498,6 +2538,12 @@ def is_game_center(image, trace):
     return all(label in labels for label in GAME_CENTER_LABELS)
 
 
+def is_exchange_store(image, trace):
+    text = read_ocr(trace, crop(image, (22, 145, 1055, 590)), "resume-exchange-store.png")
+    labels = re.sub(r"\s+", "", text)
+    return all(label in labels for label in ("兑换记录", "我能兑换的", "价格排序"))
+
+
 def resume_browsing(phone, trace):
     component = phone.foreground_component()
     package = component[0]
@@ -2518,6 +2564,9 @@ def resume_browsing(phone, trace):
             pass
         elif component == [MGAME, PROMO_WEBVIEW] and is_game_center(image, trace):
             trace.snapshot(phone, "resume-game-center", image=image, component=component)
+            phone.recover_mgame_main(vision, trace)
+        elif component == [MGAME, MSC_ACTIVITY] and is_exchange_store(image, trace):
+            trace.snapshot(phone, "resume-exchange-store", image=image, component=component)
             phone.recover_mgame_main(vision, trace)
         elif is_ranked_promo(image, trace) or is_store_detail(image, trace):
             trace.snapshot(phone, "resume-in-app", image=image)

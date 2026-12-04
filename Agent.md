@@ -31,10 +31,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\run.ps1 -OpenGameCenter
 
 ## 当前项目记忆
 
-12 月 4 日真机跑完 8 个日常阶段，含画中画中断和一次续跑用时 **37 分 08 秒**，最终 **226 次**。比 12 月 3 日快 **10 分 04 秒**，本轮少 1 项 10 秒浏览。独立 `appjump` 用时 **9 分 07 秒**，从 0/7 到 7/7，最终 **243 次**。比较效率时，从首次启动计到最后扫描，保留恢复和续跑时间，并单列任务数量、到账结果和待验证项。[12 月 4 日回测](项目状态.md#2026-12-04-真机效率回测) · [12 月 3 日回测](项目状态.md#2026-12-03-真机效率回测)
+12 月 5 日真机跑完 8 个日常阶段，从首次启动计 **34 分 27 秒**，最终 **332 次**。比 12 月 4 日快 **2 分 41 秒**，本轮 60 秒游戏从 8 项减为 6 项。独立跳转登录 APP 含补跑用时 **6 分 59 秒**，完成 **8/8**，最终 **351 次**。比较效率时，从首次启动计到最后扫描，保留恢复和续跑时间，并单列任务数量、到账结果和待验证项。[12 月 5 日回测](项目状态.md#2026-12-05-真机效率回测) · [12 月 4 日回测](项目状态.md#2026-12-04-真机效率回测)
 
 - **从游戏中心和新版书库返回**。`resume_browsing` 在已知前台活动中确认「玩游戏」「最近在玩」「好游推荐」后返回任务入口，记录 `resume-game-center`。`leave_novel_audio` 使用新版书库标题模板定位页面，再确认暂停键。两条路径均已真机验证。
-- **跳转登录 APP**。`app_jump_cards` 分列识别 APP 名称并在同列匹配按钮。`app_jump_progress` 返回页面读到的已完成项数和总数。已真机验证 8/8 和 7/7。`visit_app_jump` 在书旗小说仍显示已识别的开屏广告时等待，广告结束后再计 10 秒。补跑已到账，等待分支已通过离线回归，待真机出现 `app_jump_waiting_for_startup` 时对照退出和到账。
+- **从兑换商城返回**。`resume_browsing` 在 `MSCActivity` 中核对「兑换记录」「我能兑换的」「价格排序」后调用 `recover_mgame_main`。12 月 5 日真机记录 `resume-exchange-store`，并成功沿「我的 → 领币页 → 加次数」进入任务列表。
+- **小米启动应用弹窗**。`dismiss_app_start_prompt` 只处理 `ConfirmStartActivity`，从截图复核标题和按钮，点击唯一的「拒绝」并记录 `app_start_declined`。后续仍以列表进度和到账为准。离线回放确认了文字和位置，待带此修复的进程在真机重现弹窗时核对返回和结算。
+- **游戏退出等待**。`return_game60_panel` 在按系统返回满 3 秒、前台仍为游戏容器且右上角退出模板高置信度匹配时提前点退出。其他画面继续走原等待和退场流程。用 12 月 5 日截图和离线计时测试验证了匹配和两条等待分支，整轮提速待后续真机计量。
+- **跳转登录 APP**。`app_jump_cards` 分列识别 APP 名称并在同列匹配按钮。`app_jump_progress` 返回页面读到的已完成项数和总数。已真机验证 8/8 和 7/7。书旗小说的开屏广告和纯黑加载页由 `visit_app_jump` 检查，待页面加载后重新计 10 秒。12 月 5 日首轮停在 7/8，补跑已核对到账。重现开屏广告或纯黑页时，看日志是否命中 `app_jump_waiting_for_startup` 并核对最终到账。补跑证据为 `runs/20261205-013656-211664/screen-003-stage-end.jpg`。
 - **画中画遮挡**。12 月 4 日芒果 TV 的浮窗挡住「浏览页面领奖励」进度和按钮，首段停在 4/5。用户关闭浮窗后，常用入口按进度续跑到 5/5。重现时核对 `stopped` 和对应截图中的遮挡范围。[画中画现场记录](项目状态.md#2026-12-04-真机效率回测)
 - **广告落地和退出**。`browse_external` 已真机验证微信画布广告活动的精确匹配、计时、返回和 +3 结算。`dismiss_ad` 在新截图已识别到奖励或任务列表时直接交回调用方，记录 `ad_changed_before_dismiss`。确认同一前台广告的关闭键持续被遮挡时，保存截图后使用一次系统返回，记录 `ad_dismiss_back`。启动活动向目标页切换期间的短间隔重新识别已通过离线测试。
 - **空白广告页和应用商店提示**。`close_ad_webview` 核对广告活动、空白内容区和关闭键模板，并在点击前复核前台活动。12 月 1 日出现 `ad_webview_closed` 的 `ad-web-blank`，随后核对好物 4/10 并跑到 10/10。`wait_for_page` 在等待结算时对已确认的 `MARKET_AD_CARD` 保存 `settling-market-card` 截图并尝试返回一次。这一分支已做离线回归，待相同提示再次出现时验证。
@@ -42,7 +45,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\run.ps1 -OpenGameCenter
 - **读数与结算复查**。`timed_count` 优先用 `count-digits.png` 匹配领币次数，歧义时回退到 Windows OCR。12 月 4 日记录 52 次 `reward_count_digits_matched`。`read_progress` 在常用处理失败后尝试识别深色笔画，同一任务的裁剪像素完全相同时才复用。奖励弹窗消失后，列表若仍显示上一轮，`finish_task` 记录 `round_progress_recheck` 并短时复拍。进度和领币次数仍未增加时才转入阶段恢复。该分支待同样延迟再次出现时做真机验证。
 - **游戏回退与补跑**。`return_game60_panel` 确认回到首页活动时，走「我的 → 领币页 → 加次数」，记录 `game60_return_via_main`。12 月 4 日已验证这条路径返回并到账。`finish_games` 在后台计时后查找同一任务行。仍显示「去完成」时记录 `game60_settlement_recheck`，等待 5 秒并复拍，确认仍可执行才前台补跑。下轮触发时用 `game60_confirmed` 核对结果。
 - **待验证与真实到账**。10 秒浏览首次触发验证时保存截图和任务行，记录 `timed_verification_deferred`。同一次执行中补扫时跳过该行的「去完成」。只有同一行实际领取并核对增量后才从待验证记录移除。12 月 1 日真机只出现一次「小象超市专属福利」验证，补扫领到 4 项其他奖励。最后的 `timed_verification_pending` 显示 `pending=1`，退出码 2。现场为 `runs/20261201-001646-679103/screen-104-verification-required.jpg`。
-- **回测和取证**。以 `task_complete`、`game60_confirmed` 和 `timed_confirmed` 核对到账。听书和短剧的连续播放另看 `timed_media_completed`。12 月 4 日留有 32 秒和 62 秒的完整计时。日常最终截图为 `runs/20261204-003017-177885/screen-171-stage-end.jpg`，独立任务截图为 `runs/20261204-011201-347470/screen-003-stage-end.jpg`。改动后用项目 `.venv` 跑 `python -m unittest discover -s tests -q` 和 `python -m py_compile coin_helper.py tests/test_automation.py`，并检查 `git diff --check`。当前 67 项离线测试通过。
+- **回测和取证**。以 `task_complete`、`game60_confirmed` 和 `timed_confirmed` 核对到账。听书和短剧的连续播放另看 `timed_media_completed`。12 月 5 日留有 32 秒和 62 秒的完整计时，日常最终截图为 `runs/20261205-005917-126742/screen-179-stage-end.jpg`。改动后用项目 `.venv` 跑 `python -m unittest discover -s tests -q` 和 `python -m py_compile coin_helper.py tests/test_automation.py`，并检查 `git diff --check`。当前 70 项离线测试通过。
 
 ## 改哪里、怎么验证
 
