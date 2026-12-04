@@ -75,6 +75,7 @@ LANDING_APPS = {
 SIZE = (1080, 2400)
 CHANCES = (62, 396, 148, 458)
 PROFILE_COINS_REGION = (850, 735, 1055, 1180)
+GAME_CENTER_LABELS = ("玩游戏", "最近在玩", "好游推荐")
 
 
 @dataclass(frozen=True)
@@ -1201,6 +1202,7 @@ def finish_task(phone, vision, trace, *, allow_missing=False):
     done, total = progress
     print(f"{vision.task.name} 当前进度 {done}/{total}，剩余 {total - done} 轮。", flush=True)
     for expected in range(done + 1, total + 1):
+        round_start = frame
         last_round = expected == total
         before_count = timed_count(frame, trace, f"{vision.task.key}-{expected}-before") if last_round else None
         for attempt in range(4):
@@ -1246,6 +1248,20 @@ def finish_task(phone, vision, trace, *, allow_missing=False):
                 print(f"最后一轮已结算，任务达到 {total}/{total}。", flush=True)
                 break
             frame = find_task(phone, vision, trace, allow_missing=last_round, page=page)
+        label = f"{vision.task.key}-after-{expected}"
+        refreshed = read_progress(frame, vision, trace, label) if frame is not None else None
+        if reward is not None and refreshed == progress:
+            trace.record("round_progress_recheck", completed=progress[0], expected=expected, total=total)
+            deadline = time.monotonic() + 4
+            while refreshed == progress and time.monotonic() < deadline:
+                time.sleep(0.6)
+                frame = find_task(phone, vision, trace, allow_missing=last_round)
+                if frame is None:
+                    break
+                refreshed = read_progress(frame, vision, trace, f"{label}-recheck")
+            if (frame is not None and refreshed == progress
+                and timed_count(round_start, trace, f"{label}-prior") == timed_count(frame, trace, label)):
+                raise LandingUnconfirmed("奖励弹窗关闭后，进度和领币次数均未增加，将重新核对当前阶段。")
         if frame is None:
             after = phone.frame()
             after_count = timed_count(after, trace, f"{vision.task.key}-{expected}-after")
@@ -1254,7 +1270,7 @@ def finish_task(phone, vision, trace, *, allow_missing=False):
             trace.snapshot(phone, "final-row-removed", image=after)
             trace.record("final_row_removed", task=vision.task.key, before=before_count, after=after_count)
             break
-        progress = read_progress(frame, vision, trace, f"{vision.task.key}-after-{expected}")
+        progress = refreshed
         if progress != (expected, total):
             raise Stop(f"预期进度 {expected}/{total}，实际 {progress[0]}/{progress[1]}。")
         print(f"已核对进度 {expected}/{total}。", flush=True)
@@ -1368,7 +1384,40 @@ def game_count(image, trace, tag):
     raise CountUnreadable("无法读取任务列表的领币次数。")
 
 
+def count_digit_shapes(binary):
+    mask = np.uint8(binary < 128)
+    _, _, boxes, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    digits = sorted((x, y, width, height) for x, y, width, height, _ in boxes[1:] if height >= 45)
+    if not 1 <= len(digits) <= 4 or any(x == 0 or x + width == binary.shape[1] for x, _, width, _ in digits):
+        return []
+    return [cv2.resize(binary[y:y + height, x:x + width], (28, 40), interpolation=cv2.INTER_NEAREST)
+            for x, y, width, height in digits]
+
+
+def recognize_timed_count(image):
+    gray = cv2.cvtColor(crop(image, (84, 400, 180, 454)), cv2.COLOR_BGR2GRAY)
+    _, binary = cv2.threshold(gray, 175, 255, cv2.THRESH_BINARY_INV)
+    binary = cv2.resize(binary, None, fx=3, fy=3, interpolation=cv2.INTER_LINEAR)
+    atlas = load_templates().get("count-digits")
+    if atlas is None:
+        return None
+    references = np.stack(np.hsplit(atlas < 128, 10))
+    value = []
+    for digit in count_digit_shapes(binary):
+        errors = np.mean(references != (digit < 128), axis=(1, 2))
+        best, second = np.argsort(errors)[:2]
+        if errors[best] > 0.14 or errors[second] - errors[best] < 0.06:
+            return None
+        value.append(str(best))
+    return int("".join(value)) if value else None
+
+
 def timed_count(image, trace, tag, *, alternate=False):
+    if not alternate:
+        value = recognize_timed_count(image)
+        if value is not None:
+            trace.record("reward_count_digits_matched", tag=tag, value=value)
+            return value
     variants = [((85, 399, 166, 454), 2, 30, "-alternate")]
     if not alternate:
         variants.insert(0, ((87, 402, 160, 451), 3, 20, ""))
@@ -2000,7 +2049,8 @@ def leave_novel_audio(phone, vision):
         if component != [MGAME, NOVEL_LIBRARY]:
             return
         image = phone.frame()
-        if vision.match(image, "listen30_library", (82, 124, 351, 216)):
+        title = (82, 124, 351, 216)
+        if vision.match(image, "listen30_library", title) or vision.match(image, "listen30_library_alt", title, 0.89):
             pause = vision.match(image, "listen30_library_pause", (612, 2083, 709, 2192))
             if pause:
                 phone.tap(center(pause))
@@ -2181,28 +2231,38 @@ def find_app_jump_list(phone, vision, image):
 
 def app_jump_progress(image, title, trace, index):
     _, top, right, bottom = title
-    text = read_ocr(trace, crop(image, (right, top - 10, right + 160, bottom + 10)),
-                    f"app-jump-progress-{index}.png")
-    match = re.search(r"(?<!\d)([0-8])[/／]8(?!\d)", re.sub(r"\s+", "", text))
-    if match is None:
-        raise CountUnreadable("未识别到跳转登录 APP 的 0–8 项进度。")
-    return int(match[1])
+    values = read_progress_values(trace, crop(image, (right, top - 10, right + 160, bottom + 10)),
+                                  f"app-jump-progress-{index}.png")
+    if len(values) != 1:
+        raise CountUnreadable("未识别到跳转登录 APP 的进度和任务总数。")
+    return values[0]
 
 
 def app_jump_cards(image, title, vision, trace, index):
     top = title[1] + 108
-    area = (175, top, 1045, min(2320, title[1] + 715))
-    result = read_ocr(trace, crop(image, area), f"app-jump-cards-{index}.png", layout=True)
+    bottom = min(2320, title[1] + 715)
+    left_names = crop(image, (290, top, 455, bottom))
+    right_names = crop(image, (715, top, 880, bottom))
+    divider = np.full((28, 165, 3), 255, dtype=np.uint8)
+    labels = np.concatenate((left_names, divider, right_names), axis=0)
+    labels = cv2.resize(labels, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+    result = read_ocr(trace, labels, f"app-jump-cards-{index}.png", layout=True)
+    right_start = bottom - top + divider.shape[0]
     cards = {}
     for line in json.loads(result):
-        label = re.sub(r"\s+", "", line["text"]).casefold()
+        label = re.sub(r"\s+", "", line["text"]).casefold().replace("白度极速版", "百度极速版")
+        y = round(line["box"][1] / 2)
+        if y >= right_start:
+            left, y = 876, y - right_start
+        elif y < bottom - top:
+            left = 454
+        else:
+            continue
+        y += top
         for name, package in APP_JUMP_TARGETS.items():
             if name.casefold() not in label and not (name == "猫耳FM" and "猫fm" in label):
                 continue
-            x, y = (round(value) for value in line["box"][:2])
-            left = 454 if x + area[0] < 620 else 876
-            y += top
-            region = (left, y - 10, left + 160, min(y + 75, 2330))
+            region = (left, y - 12, left + 160, min(y + 107, 2330))
             claim = vision.match(image, "app_jump_claim", region, 0.88, competing="app_jump_go")
             go = vision.match(image, "app_jump_go", region, 0.88, competing="app_jump_claim")
             if claim:
@@ -2220,6 +2280,8 @@ def visit_app_jump(phone, trace, package):
     opened = False
     since = None
     elapsed = False
+    shuqi_vision = Vision() if package == APP_JUMP_TARGETS["书旗小说"] else None
+    waiting_for_startup = False
     while time.monotonic() < deadline:
         foreground = phone.foreground()
         if foreground == APP_LOCK:
@@ -2231,8 +2293,21 @@ def visit_app_jump(phone, trace, package):
                 since = now
             if not opened:
                 opened = True
-                deadline = now + 2 * APP_JUMP_WAIT_SECONDS + 5
+                deadline = now + 2 * APP_JUMP_WAIT_SECONDS + (20 if shuqi_vision else 5)
                 trace.record("app_jump_opened", package=package)
+            if shuqi_vision and (waiting_for_startup or now - since >= APP_JUMP_WAIT_SECONDS):
+                image = phone.capture()
+                if shuqi_vision.match(image, "app_jump_shuqi_startup", (322, 2045, 756, 2240), 0.91):
+                    if not waiting_for_startup:
+                        trace.snapshot(phone, "app-jump-startup-ad", image=image)
+                        trace.record("app_jump_waiting_for_startup", package=package)
+                    waiting_for_startup = True
+                    time.sleep(0.55)
+                    continue
+                if waiting_for_startup:
+                    waiting_for_startup = False
+                    since = time.monotonic()
+                    continue
             if now - since >= APP_JUMP_WAIT_SECONDS:
                 elapsed = True
                 trace.record("app_jump_visit_elapsed", package=package, seconds=APP_JUMP_WAIT_SECONDS)
@@ -2261,9 +2336,10 @@ def visit_app_jump(phone, trace, package):
 def finish_app_jump(phone, vision, trace, attempted):
     installed = set(phone.adb_call("shell", "pm", "list", "packages").decode().splitlines())
     previous = None
+    task_total = None
     pending = None
     visited = False
-    for index in range(17):
+    for index in range(2 * len(APP_JUMP_TARGETS) + 1):
         for refresh in range(3):
             image = game60_panel(phone, vision, trace)
             result = find_app_jump_list(phone, vision, image)
@@ -2275,8 +2351,11 @@ def finish_app_jump(phone, vision, trace, attempted):
                 raise Stop("跳转登录 APP 任务已移出列表，未核对最终进度。")
             image, title = result
             sample = f"{index}-{refresh}" if refresh else index
-            completed = app_jump_progress(image, title, trace, sample)
-            if completed == 8:
+            completed, total = app_jump_progress(image, title, trace, sample)
+            if task_total is not None and total != task_total:
+                raise Stop(f"跳转登录 APP 的任务总数已变化：{task_total} → {total}。")
+            task_total = total
+            if completed == total:
                 break
             cards = app_jump_cards(image, title, vision, trace, sample)
             candidates = [(package, name, action) for package, (name, action, _) in cards.items()
@@ -2286,15 +2365,15 @@ def finish_app_jump(phone, vision, trace, attempted):
             trace.record("app_jump_settlement_wait", package=pending, progress=completed)
             time.sleep(1.5)
         if previous is not None and completed < previous:
-            raise Stop(f"跳转登录 APP 进度异常回退：{previous}/8 → {completed}/8。")
+            raise Stop(f"跳转登录 APP 进度异常回退：{previous}/{total} → {completed}/{total}。")
         if pending is not None:
             trace.record("app_jump_result", package=pending, before=previous, after=completed)
-        trace.record("app_jump_progress", completed=completed, total=8)
-        if completed == 8:
-            print("跳转登录 APP 任务已核对完成 8/8。", flush=True)
+        trace.record("app_jump_progress", completed=completed, total=total)
+        if completed == total:
+            print(f"跳转登录 APP 任务已核对完成 {completed}/{total}。", flush=True)
             return
         if not candidates:
-            message = f"跳转登录 APP 已核对到 {completed}/8，本轮没有新奖励可领取或未尝试的已识别入口。"
+            message = f"跳转登录 APP 已核对到 {completed}/{total}，当前没有可继续的已识别入口。"
             if visited:
                 raise RoundUnsettled(message)
             raise Stop(message)
@@ -2312,7 +2391,7 @@ def finish_app_jump(phone, vision, trace, attempted):
         if not verified or verified[1] != action:
             raise LandingUnconfirmed(f"点击前未能重新确认{name}的入口状态。")
         box = verified[2]
-        print(f"跳转登录 APP {completed}/8 · {name}", flush=True)
+        print(f"跳转登录 APP {completed}/{total} · {name}", flush=True)
         phone.tap(center(box))
         trace.record("app_jump_tap", package=package, action=action, point=center(box))
         if action == "go" and visit_app_jump(phone, trace, package):
@@ -2413,6 +2492,12 @@ def run_stages(phone, trace, task_key, visions, settled, *, foreground_games=Fal
         print("自动加次数任务各阶段已处理完毕，请以每项结算和跳过提示为准。", flush=True)
 
 
+def is_game_center(image, trace):
+    text = read_ocr(trace, crop(image, (0, 105, 750, 1160)), "resume-game-center.png")
+    labels = re.sub(r"\s+", "", text)
+    return all(label in labels for label in GAME_CENTER_LABELS)
+
+
 def resume_browsing(phone, trace):
     component = phone.foreground_component()
     package = component[0]
@@ -2431,6 +2516,9 @@ def resume_browsing(phone, trace):
     if vision.identify(image)[0] == "unknown":
         if close_share_dialog(phone, vision, trace, image) or close_ad_webview(phone, vision, image, trace):
             pass
+        elif component == [MGAME, PROMO_WEBVIEW] and is_game_center(image, trace):
+            trace.snapshot(phone, "resume-game-center", image=image, component=component)
+            phone.recover_mgame_main(vision, trace)
         elif is_ranked_promo(image, trace) or is_store_detail(image, trace):
             trace.snapshot(phone, "resume-in-app", image=image)
             phone.back()
@@ -2468,7 +2556,7 @@ def open_game_center(phone, trace):
             prompt_tapped = True
             time.sleep(0.8)
             continue
-        if "玩游戏" in text and "好游推荐" in text and "最近在玩" in text:
+        if all(label in text for label in GAME_CENTER_LABELS):
             trace.record("game_center_ready")
             print("已确认打开游戏中心「玩游戏」首页。", flush=True)
             return
@@ -2554,8 +2642,8 @@ def main():
                     title = app_jump_title(image, vision)
                     if not title:
                         raise Stop("当前画面未显示跳转登录 APP 的任务组。")
-                    completed = app_jump_progress(image, title, trace, 0)
-                    print(f"当前跳转登录 APP 进度 {completed}/8。")
+                    completed, total = app_jump_progress(image, title, trace, 0)
+                    print(f"当前跳转登录 APP 进度 {completed}/{total}。")
                     return 0
                 if args.task in {"games", *TIMED_SECONDS, "timed", "elephant"}:
                     vision = Vision()

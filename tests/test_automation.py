@@ -73,6 +73,29 @@ class AutomationTests(unittest.TestCase):
         self.trace.snapshot.assert_called_once_with(self.phone, "list-late-reward", image=popup)
         self.phone.scroll.assert_not_called()
 
+    def test_game_center_requires_the_title_and_both_sections(self):
+        frame = helper.np.full((2400, 1080, 3), 255, dtype=helper.np.uint8)
+        with patch.object(helper, "read_ocr", side_effect=["玩游戏 最近在玩 好游推荐", "玩游戏 最近在玩", ""]):
+            self.assertTrue(helper.is_game_center(frame, self.trace))
+            self.assertFalse(helper.is_game_center(frame, self.trace))
+            self.assertFalse(helper.is_game_center(frame, self.trace))
+
+    def test_reward_progress_is_rechecked_before_another_ad_is_opened(self):
+        frame = object()
+        clock = Clock()
+        with (
+            patch.object(helper, "time", clock),
+            patch.object(helper, "dismiss_reward", return_value=(None, None)),
+            patch.object(helper, "find_task", return_value=frame),
+            patch.object(helper, "read_progress", side_effect=[(0, 2), (0, 2), (1, 2)]),
+            patch.object(helper, "timed_count", return_value=10),
+            patch.object(helper, "browse_one", side_effect=["reward", "reward_final"]) as browse,
+        ):
+            helper.finish_task(self.phone, self.vision, self.trace)
+        self.assertEqual([call.args[-1] for call in browse.call_args_list], [(0, 2), (1, 2)])
+        self.assertEqual(clock.waits, [0.6])
+        self.trace.record.assert_any_call("round_progress_recheck", completed=0, expected=1, total=2)
+
     def test_ad_with_obscured_close_uses_back_after_rechecking_the_foreground(self):
         component = [helper.MGAME, "ad.Activity"]
         self.phone.foreground_component.return_value = component
@@ -223,15 +246,21 @@ class AutomationTests(unittest.TestCase):
     def test_app_jump_matches_lowercase_qq_music_label_and_claim(self):
         image = helper.np.zeros((2400, 1080, 3), dtype=helper.np.uint8)
         claim = (878, 820, 1024, 860)
+        go = (456, 820, 605, 860)
         image[820:860, 878:1024] = (0, 100, 230)
-        ocr = helper.json.dumps([{"text": "qq 音乐", "box": [540, 15, 620, 45]}])
+        ocr = helper.json.dumps([
+            {"text": "UC 浏览器", "box": [8, 30, 245, 90]},
+            {"text": "qq 音乐", "box": [8, 1300, 230, 1360]},
+        ])
         with (
             patch.object(helper, "read_ocr", return_value=ocr),
-            patch.object(self.vision, "match", side_effect=[claim, None]),
+            patch.object(self.vision, "match", side_effect=[None, go, claim, None]) as match,
         ):
             self.assertEqual(helper.app_jump_cards(image, (180, 700, 620, 755), self.vision, self.trace, 0), {
+                "com.UCMobile": ("UC浏览器", "go", go),
                 "com.tencent.qqmusic": ("QQ音乐", "claim", claim),
             })
+        self.assertEqual([call.args[2][0] for call in match.call_args_list], [454, 454, 876, 876])
 
     def test_game_still_foreground_after_main_recovery_gets_one_restart(self):
         clock = Clock()
@@ -539,6 +568,26 @@ class AutomationTests(unittest.TestCase):
         self.phone.adb_call.assert_not_called()
         self.phone.return_to_mgame.assert_called_once()
 
+    def test_app_jump_reads_total_from_the_page(self):
+        image = helper.np.zeros((125, 280, 3), dtype=helper.np.uint8)
+        with patch.object(helper, "read_ocr", side_effect=["( 0 / 7 )", "(8/8)", "(8/7)"]):
+            self.assertEqual(helper.app_jump_progress(image, (15, 25, 100, 75), self.trace, 0), (0, 7))
+            self.assertEqual(helper.app_jump_progress(image, (15, 25, 100, 75), self.trace, 1), (8, 8))
+            with self.assertRaises(helper.CountUnreadable):
+                helper.app_jump_progress(image, (15, 25, 100, 75), self.trace, 2)
+
+    def test_app_jump_waits_for_shuqi_startup_ad_then_counts_ten_seconds(self):
+        clock = Clock()
+        package = helper.APP_JUMP_TARGETS["书旗小说"]
+        self.phone.foreground.side_effect = lambda: helper.MGAME if self.phone.adb_call.called else package
+        self.vision.match.side_effect = [(376, 2095, 705, 2179), None, None]
+        with patch.object(helper, "time", clock), patch.object(helper, "Vision", return_value=self.vision):
+            self.assertTrue(helper.visit_app_jump(self.phone, self.trace, package))
+        self.assertGreaterEqual(clock.now, 20)
+        self.assertLess(clock.now, 22)
+        self.trace.record.assert_any_call("app_jump_waiting_for_startup", package=package)
+        self.phone.adb_call.assert_called_once_with("shell", "input", "keyevent", "KEYCODE_BACK")
+
     def test_app_jump_rechecks_before_stopping_for_a_delayed_claim(self):
         clock = Clock()
         package = "com.baidu.BaiduMap"
@@ -554,7 +603,7 @@ class AutomationTests(unittest.TestCase):
             patch.object(helper, "game60_panel", return_value=image),
             patch.object(helper, "find_app_jump_list", return_value=(image, title)),
             patch.object(helper, "app_jump_title", return_value=title),
-            patch.object(helper, "app_jump_progress", side_effect=[7, 7, 7, 8]),
+            patch.object(helper, "app_jump_progress", side_effect=[(6, 7), (6, 7), (6, 7), (7, 7)]),
             patch.object(helper, "app_jump_cards", side_effect=[go, go, go, claim, claim]),
             patch.object(helper, "visit_app_jump", return_value=True) as visit,
         ):
@@ -562,8 +611,9 @@ class AutomationTests(unittest.TestCase):
 
         visit.assert_called_once_with(self.phone, self.trace, package)
         self.assertEqual(self.phone.tap.call_count, 2)
-        self.trace.record.assert_any_call("app_jump_settlement_wait", package=package, progress=7)
-        self.trace.record.assert_any_call("app_jump_result", package=package, before=7, after=8)
+        self.trace.record.assert_any_call("app_jump_settlement_wait", package=package, progress=6)
+        self.trace.record.assert_any_call("app_jump_result", package=package, before=6, after=7)
+        self.trace.record.assert_any_call("app_jump_progress", completed=7, total=7)
 
     def test_app_jump_restarts_mgame_once_and_claims_without_revisiting(self):
         package = "com.baidu.BaiduMap"
@@ -580,7 +630,7 @@ class AutomationTests(unittest.TestCase):
             patch.object(helper, "game60_panel", return_value=image),
             patch.object(helper, "find_app_jump_list", return_value=(image, title)),
             patch.object(helper, "app_jump_title", return_value=title),
-            patch.object(helper, "app_jump_progress", side_effect=[7, 7, 7, 7, 7, 8]),
+            patch.object(helper, "app_jump_progress", side_effect=[(7, 8)] * 5 + [(8, 8)]),
             patch.object(helper, "app_jump_cards", side_effect=[go, go, go, go, go, claim, claim]),
             patch.object(helper, "visit_app_jump", return_value=True) as visit,
             patch.object(helper, "finish_task") as daily,
@@ -671,6 +721,14 @@ class AutomationTests(unittest.TestCase):
         with patch.object(helper, "decode", return_value=landscape):
             self.assertIs(phone.capture(calibrated=False), landscape)
 
+    def test_novel_library_alternate_heading_uses_the_verified_pause_and_back(self):
+        self.phone.foreground_component.return_value = [helper.MGAME, helper.NOVEL_LIBRARY]
+        self.vision.match.side_effect = [None, (91, 131, 315, 199), (627, 2111, 688, 2186)]
+        with patch.object(helper, "time", Clock()):
+            helper.leave_novel_audio(self.phone, self.vision)
+        self.phone.tap.assert_called_once_with((657, 2148))
+        self.phone.back.assert_called_once_with()
+
     def test_foreground_read_probes_usb_after_a_partial_adb_result(self):
         phone = helper.Phone.__new__(helper.Phone)
         phone.adb_call = MagicMock(side_effect=[helper.Stop("partial activity listing"), helper.DeviceDisconnected("gone")])
@@ -688,6 +746,15 @@ class AutomationTests(unittest.TestCase):
             self.assertEqual(helper.confirm_reward_count(capture, self.trace, "listen", 292, 2, 10), (image, 294))
         capture.assert_called_once()
         self.assertTrue(count.call_args.kwargs["alternate"])
+
+    def test_count_digit_matching_keeps_the_leading_digits(self):
+        atlas = helper.load_templates()["count-digits"]
+        frame = helper.np.zeros((2400, 1080, 3), dtype=helper.np.uint8)
+        self.assertIsNone(helper.recognize_timed_count(frame))
+        glyphs = [atlas[:, digit * 28:(digit + 1) * 28] for digit in (3, 1, 4)]
+        with patch.object(helper, "count_digit_shapes", return_value=glyphs):
+            self.assertEqual(helper.timed_count(frame, self.trace, "three-digits"), 314)
+        self.trace.record.assert_called_once_with("reward_count_digits_matched", tag="three-digits", value=314)
 
     def test_late_qqlive_return_button_recovers_reward_wait(self):
         self.phone.frame.side_effect = [helper.ForegroundChanged(), helper.ForegroundChanged(), "reward"]
