@@ -756,12 +756,24 @@ class AutomationTests(unittest.TestCase):
         frame = helper.np.full((2400, 1080, 3), 255, dtype=helper.np.uint8)
         component = [helper.MGAME, helper.AD_WEBVIEW]
         self.phone.foreground_component.return_value = component
-        self.vision.match.side_effect = [None, None, None, None, None, (181, 150, 229, 194)]
+        self.vision.match.side_effect = [None] * 7 + [(181, 150, 229, 194)]
         self.assertFalse(helper.close_ad_webview(self.phone, self.vision, frame, self.trace))
         self.phone.tap.assert_not_called()
         self.assertTrue(helper.close_ad_webview(self.phone, self.vision, frame, self.trace))
         self.phone.tap.assert_called_once_with((205, 172))
         self.trace.record.assert_called_once_with("ad_webview_closed", state="ad-web-blank", point=(205, 172))
+
+    def test_qqlive_ad_webview_requires_branding_and_the_close_control(self):
+        frame = helper.np.zeros((2400, 1080, 3), dtype=helper.np.uint8)
+        component = [helper.MGAME, helper.AD_WEBVIEW]
+        self.phone.foreground_component.return_value = component
+        close = (182, 149, 230, 196)
+        self.vision.match.side_effect = [None, None, None, None, None, (47, 292, 288, 345), close]
+        self.assertFalse(helper.close_ad_webview(self.phone, self.vision, frame, self.trace))
+        self.phone.tap.assert_not_called()
+        self.assertTrue(helper.close_ad_webview(self.phone, self.vision, frame, self.trace))
+        self.phone.tap.assert_called_once_with(helper.center(close))
+        self.trace.record.assert_called_once_with("ad_webview_closed", state="ad-web-qqlive", point=helper.center(close))
 
     def test_settlement_returns_once_from_the_market_ad_card(self):
         self.phone.frame.side_effect = [helper.ForegroundChanged(), helper.ForegroundChanged(), "reward"]

@@ -716,6 +716,8 @@ def close_ad_webview(phone, vision, image, trace):
         state = "ad-web-error"
     elif vision.match(image, "ad_web_store", header, 0.88):
         state = "ad-web-store"
+    elif vision.match(image, "ad_web_qqlive", (24, 264, 365, 374), 0.93):
+        state = "ad-web-qqlive"
     else:
         body = crop(image, (80, 280, 1000, 2240))
         white = cv2.inRange(body, (249, 249, 249), (255, 255, 255))
