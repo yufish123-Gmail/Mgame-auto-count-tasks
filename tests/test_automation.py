@@ -232,7 +232,7 @@ class AutomationTests(unittest.TestCase):
                 clock = Clock()
                 self.phone.reset_mock()
 
-                def match(_image, name, _region, threshold):
+                def match(_image, name, _region, threshold, **_options):
                     if name == "game60_exit_capsule" and (clear or threshold == 0.90):
                         return capsule
                     return None
@@ -245,6 +245,18 @@ class AutomationTests(unittest.TestCase):
                 self.phone.back.assert_called_once_with()
                 self.phone.tap.assert_called_once_with((988, 101))
                 self.assertEqual(clock.now, 3 if clear else 6)
+
+    def test_month_pay_closes_the_overlay_then_backs_out_of_the_recognized_home(self):
+        home = [helper.MGAME, helper.MONTH_PAY_ACTIVITY]
+        self.phone.foreground_component.return_value = home
+        self.vision.match.side_effect = [(982, 345, 1030, 410), (58, 520, 510, 635), (99, 192, 334, 254)]
+
+        with patch.object(helper, "time", Clock()):
+            helper.leave_browse10_month(self.phone, self.vision, self.trace)
+
+        self.phone.tap.assert_called_once_with((1006, 377))
+        self.phone.back.assert_called_once_with()
+        self.trace.record.assert_any_call("browse10_month_return", activity=helper.MONTH_PAY_ACTIVITY)
 
     def test_game_panel_rechecks_home_tabs_when_the_first_screenshot_is_still_loading(self):
         self.phone.foreground_component.return_value = helper.MGAME_MAIN.split("/", 1)
@@ -296,6 +308,20 @@ class AutomationTests(unittest.TestCase):
         self.phone.tap.assert_not_called()
         self.phone.back.assert_not_called()
 
+    def test_repeatedly_blocked_page_ad_restarts_once_and_rechecks_progress(self):
+        with (
+            patch.object(helper, "dismiss_reward", return_value=(None, None)),
+            patch.object(helper, "find_task", return_value=object()),
+            patch.object(helper, "read_progress", side_effect=[(3, 4)] * 4) as progress,
+            patch.object(helper, "timed_count", return_value=10),
+            patch.object(helper, "browse_one", side_effect=[None, None, "reward_final"]) as browse,
+        ):
+            helper.finish_task(self.phone, self.vision, self.trace)
+        self.phone.restart_mgame.assert_called_once_with(self.vision, self.trace)
+        self.assertEqual(progress.call_args.args[-1], "page-restart-4")
+        self.assertEqual([call.args[-1] for call in browse.call_args_list], [(3, 4)] * 3)
+        self.trace.record.assert_any_call("task_complete", task="page", completed=4, total=4)
+
     def test_elephant_cancellation_only_taps_the_verified_close_control(self):
         component = [helper.MGAME, helper.VERIFICATION_ACTIVITY]
         self.phone.foreground_component.return_value = component
@@ -336,11 +362,31 @@ class AutomationTests(unittest.TestCase):
             patch.object(helper, "read_ocr", return_value=ocr),
             patch.object(self.vision, "match", side_effect=[None, go, claim, None]) as match,
         ):
-            self.assertEqual(helper.app_jump_cards(image, (180, 700, 620, 755), self.vision, self.trace, 0), {
+            self.assertEqual(helper.app_jump_cards(image, (180, 700, 620, 755), self.vision, self.trace), {
                 "com.UCMobile": ("UC浏览器", "go", go),
                 "com.tencent.qqmusic": ("QQ音乐", "claim", claim),
             })
         self.assertEqual([call.args[2][0] for call in match.call_args_list], [454, 454, 876, 876])
+
+    def test_app_jump_reuses_names_but_checks_the_button_on_each_frame(self):
+        self.trace.directory = Path("runs")
+        self.trace.ocr_samples = {}
+        title = (180, 700, 620, 755)
+        initial = helper.np.zeros((2400, 1080, 3), dtype=helper.np.uint8)
+        updated = initial.copy()
+        button = (456, 820, 605, 860)
+        updated[820:860, 456:605] = (0, 100, 230)
+        ocr = helper.json.dumps([{"text": "UC 浏览器", "box": [8, 30, 245, 90]}]).encode()
+        with (
+            patch.object(helper, "save_image"),
+            patch.object(helper, "run_command", return_value=ocr) as command,
+            patch.object(self.vision, "match", side_effect=[None, button, button, None]),
+        ):
+            before = helper.app_jump_cards(initial, title, self.vision, self.trace)
+            after = helper.app_jump_cards(updated, title, self.vision, self.trace)
+        self.assertEqual(before["com.UCMobile"][1], "go")
+        self.assertEqual(after["com.UCMobile"][1], "claim")
+        command.assert_called_once()
 
     def test_game_still_foreground_after_main_recovery_gets_one_restart(self):
         clock = Clock()
@@ -462,21 +508,28 @@ class AutomationTests(unittest.TestCase):
         self.assertEqual(browse.call_count, 2)
         self.trace.record.assert_any_call("task_complete", task="promo", completed=1, total=1)
 
-    def test_full_run_defers_unsettled_promo_until_after_timed_stages(self):
+    def test_full_run_defers_unsettled_browsing_until_after_timed_stages(self):
         visions = [MagicMock(task=task) for task in helper.TASKS]
-        with (
-            patch.object(helper, "finish_task", side_effect=[None, None, helper.RoundUnsettled("promo"), None]) as finish,
-            patch.object(helper, "finish_games"),
-            patch.object(helper, "finish_browse10"),
-            patch.object(helper, "finish_app_jump") as app_jump,
-        ):
-            helper.run_stages(self.phone, self.trace, "all", visions, set())
-        started = [call.kwargs["stage"] for call in self.trace.record.call_args_list if call.args[0] == "stage_started"]
-        self.assertEqual(started, ["page", "goods", "promo", "games", "browse10", "play20", "listen30", "watch60", "promo"])
-        app_jump.assert_not_called()
-        self.assertFalse(finish.call_args.kwargs["allow_missing"])
-        self.trace.record.assert_any_call("stage_deferred", reason="promo")
-        self.trace.record.assert_called_with("all_stages_finished")
+        for index, task in enumerate(helper.TASKS):
+            with self.subTest(task=task.key):
+                self.trace.reset_mock()
+                outcomes = [None] * 4
+                outcomes[index] = helper.RoundUnsettled(task.key)
+                with (
+                    patch.object(helper, "finish_task", side_effect=outcomes) as finish,
+                    patch.object(helper, "finish_games"),
+                    patch.object(helper, "finish_browse10"),
+                    patch.object(helper, "finish_app_jump") as app_jump,
+                ):
+                    helper.run_stages(self.phone, self.trace, "all", visions, set())
+                started = [call.kwargs["stage"] for call in self.trace.record.call_args_list
+                           if call.args[0] == "stage_started"]
+                self.assertEqual(started, ["page", "goods", "promo", "games", "browse10", "play20",
+                                           "listen30", "watch60", task.key])
+                app_jump.assert_not_called()
+                self.assertFalse(finish.call_args.kwargs["allow_missing"])
+                self.trace.record.assert_any_call("stage_deferred", reason=task.key)
+                self.trace.record.assert_called_with("all_stages_finished")
 
     def test_full_run_handles_independent_stages_before_handing_off_verification(self):
         calls = []

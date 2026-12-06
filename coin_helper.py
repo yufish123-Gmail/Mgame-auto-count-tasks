@@ -27,6 +27,7 @@ APP_START_PROMPT = [APP_LOCK, "com.miui.wakepath.ui.ConfirmStartActivity"]
 PROMO_ACTIVITY = "com.meituan.android.knb.core.StandardKnbActivity"
 MRN_BASE_ACTIVITY = "com.meituan.android.mrn.container.MRNBaseActivity"
 MSC_ACTIVITY = "com.meituan.msc.modules.container.MSCActivity"
+MONTH_PAY_ACTIVITY = "com.sankuai.eh.framework.EHContainerActivity"
 PROMO_SEARCH = MGAME + ".search.result.SearchResultActivity"
 PROMO_WEBVIEW = "com.sankuai.titans.adapter.mtapp.KNBWebViewActivity"
 VERIFICATION_ACTIVITY = "com.meituan.android.yoda.activity.YodaRouterTransparentActivity"
@@ -1236,10 +1237,14 @@ def finish_task(phone, vision, trace, *, allow_missing=False):
         round_start = frame
         last_round = expected == total
         before_count = timed_count(frame, trace, f"{vision.task.key}-{expected}-before") if last_round else None
+        blocked_streak = 0
+        restarted = False
         for attempt in range(4):
             try:
                 reward = browse_one(phone, vision, trace, frame, progress)
+                blocked_streak = blocked_streak + 1 if reward is None else 0
             except (LandingUnconfirmed, ForegroundChanged, CaptureUnavailable) as exc:
+                blocked_streak = 0
                 reward = recover_ad_round(phone, vision, trace, exc)
             if reward is not None:
                 break
@@ -1253,8 +1258,9 @@ def finish_task(phone, vision, trace, *, allow_missing=False):
                 break
             if refreshed != progress:
                 raise Stop(f"广告关闭后进度异常变化：{refreshed[0]}/{refreshed[1]}。")
-            if attempt == 1 and vision.task.key == "promo":
-                trace.record("promo_round_restarting", completed=refreshed[0], total=total)
+            if not restarted and attempt < 3 and (blocked_streak >= 2 or attempt == 1 and vision.task.key == "promo"):
+                trace.record("browse_round_restarting", task=vision.task.key, completed=refreshed[0], total=total)
+                restarted = True
                 phone.restart_mgame(vision, trace)
                 frame = find_task(phone, vision, trace, allow_missing=last_round)
                 if frame is None:
@@ -1652,11 +1658,16 @@ def play_game60(phone, vision, trace, seconds=GAME_WAIT_SECONDS, *, foreground=F
     return image
 
 
+def game60_exit_capsule(vision, image, minimum):
+    region = (925, 25, 1079, 175)
+    return (vision.match(image, "game60_exit_capsule", region, minimum)
+            or vision.match(image, "game60_exit_capsule", region, minimum, white_mask=True))
+
+
 def return_game60_panel(phone, vision, trace):
     listing = {"list", "task", "task_unavailable"}
     main = MGAME_MAIN.split("/", 1)
     game = [MGAME, GAME_ACTIVITY]
-    capsule_region = (925, 25, 1079, 175)
     deadline = time.monotonic() + 18
     back_sent_at = None
     button = None
@@ -1688,7 +1699,7 @@ def return_game60_panel(phone, vision, trace):
                 back_sent_at = time.monotonic()
                 deadline = min(deadline, back_sent_at + 6)
             elif component == game and back_sent_at is not None and time.monotonic() - back_sent_at >= 3:
-                button = vision.match(image, "game60_exit_capsule", capsule_region, 0.93)
+                button = game60_exit_capsule(vision, image, 0.93)
                 if button:
                     break
         time.sleep(0.5)
@@ -1702,7 +1713,7 @@ def return_game60_panel(phone, vision, trace):
             raise Stop("切回Mgame后未能返回游戏任务列表。")
         image = phone.frame()
         button = (vision.match(image, "game60_exit", (925, 25, 1079, 210), 0.88)
-                  or vision.match(image, "game60_exit_capsule", capsule_region, 0.90))
+                  or game60_exit_capsule(vision, image, 0.90))
         if not button:
             raise Stop("未识别到小游戏的退出按钮。")
     if phone.foreground_component() != game:
@@ -1886,6 +1897,10 @@ def browse10_landing(phone, vision, trace, *, elephant_only=False):
     raise LandingUnconfirmed("未识别浏览任务打开的页面。")
 
 
+def is_month_pay_home(image, vision):
+    return bool(vision.match(image, "month_pay_home", (73, 160, 348, 270), 0.94))
+
+
 def leave_browse10_month(phone, vision, trace):
     image = phone.frame()
     close = vision.match(image, "browse10_month_close", (965, 330, 1049, 418))
@@ -1895,11 +1910,16 @@ def leave_browse10_month(phone, vision, trace):
     trace.record("browse10_month_closed")
     deadline = time.monotonic() + 6
     while time.monotonic() < deadline:
-        if phone.foreground_component() == [MGAME, PROMO_WEBVIEW]:
+        component = phone.foreground_component()
+        if component == [MGAME, PROMO_WEBVIEW] or (
+            component == [MGAME, MONTH_PAY_ACTIVITY] and is_month_pay_home(phone.frame(), vision)
+            and phone.foreground_component() == component
+        ):
             phone.back()
+            trace.record("browse10_month_return", activity=component[1])
             return
         time.sleep(0.5)
-    raise Stop("关闭活动浮层后未确认返回入口。")
+    raise LandingUnconfirmed("关闭活动浮层后未确认返回入口。")
 
 
 def browse10_review_exit_button(image, vision, trace):
@@ -2277,7 +2297,7 @@ def app_jump_progress(image, title, trace, index):
     return values[0]
 
 
-def app_jump_cards(image, title, vision, trace, index):
+def app_jump_cards(image, title, vision, trace):
     top = title[1] + 108
     bottom = min(2320, title[1] + 715)
     left_names = crop(image, (290, top, 455, bottom))
@@ -2285,7 +2305,7 @@ def app_jump_cards(image, title, vision, trace, index):
     divider = np.full((28, 165, 3), 255, dtype=np.uint8)
     labels = np.concatenate((left_names, divider, right_names), axis=0)
     labels = cv2.resize(labels, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
-    result = read_ocr(trace, labels, f"app-jump-cards-{index}.png", layout=True)
+    result = read_ocr(trace, labels, "app-jump-cards.png", layout=True, reuse=True)
     right_start = bottom - top + divider.shape[0]
     cards = {}
     for line in json.loads(result):
@@ -2399,7 +2419,7 @@ def finish_app_jump(phone, vision, trace, attempted):
             task_total = total
             if completed == total:
                 break
-            cards = app_jump_cards(image, title, vision, trace, sample)
+            cards = app_jump_cards(image, title, vision, trace)
             candidates = [(package, name, action) for package, (name, action, _) in cards.items()
                           if (package, action) not in attempted]
             if candidates or pending is None or refresh == 2:
@@ -2429,7 +2449,7 @@ def finish_app_jump(phone, vision, trace, attempted):
         fresh_title = app_jump_title(fresh, vision)
         if not fresh_title:
             raise LandingUnconfirmed("点击前跳转登录 APP 的任务组已离开当前画面。")
-        verified = app_jump_cards(fresh, fresh_title, vision, trace, f"{index}-before-tap").get(package)
+        verified = app_jump_cards(fresh, fresh_title, vision, trace).get(package)
         if not verified or verified[1] != action:
             raise LandingUnconfirmed(f"点击前未能重新确认{name}的入口状态。")
         box = verified[2]
@@ -2455,7 +2475,7 @@ def run_stages(phone, trace, task_key, visions, settled, *, foreground_games=Fal
     if task_key == "elephant":
         stages.append(("elephant", f"{ELEPHANT_TASK}浏览 +2", Vision(TASKS[2])))
 
-    deferred_promo = False
+    deferred_browsing = set()
     deferred_verification = False
     pending_browse_verification = []
     app_jump_attempted = set()
@@ -2485,7 +2505,7 @@ def run_stages(phone, trace, task_key, visions, settled, *, foreground_games=Fal
                             pending_verification=pending_browse_verification if key == "browse10" else None,
                         )
                     else:
-                        finish_task(phone, vision, trace, allow_missing=not (key == "promo" and deferred_promo))
+                        finish_task(phone, vision, trace, allow_missing=key not in deferred_browsing)
                     break
                 except VerificationRequired as exc:
                     if task_key != "all" or key != "browse10" or deferred_verification:
@@ -2504,12 +2524,13 @@ def run_stages(phone, trace, task_key, visions, settled, *, foreground_games=Fal
                         print("跳转奖励暂未刷新，重开美团后重新核对。", flush=True)
                         phone.restart_mgame(vision, trace)
                         continue
-                    if task_key != "all" or key != "promo" or deferred_promo:
+                    if task_key != "all" or key not in {task.key for task in TASKS} or key in deferred_browsing:
                         raise
-                    deferred_promo = deferred = True
+                    deferred_browsing.add(key)
+                    deferred = True
                     stages.append((key, label, vision))
                     trace.record("stage_deferred", reason=str(exc))
-                    print("优惠活动暂未结算，先完成后续阶段，最后再补试。", flush=True)
+                    print(f"{label}暂未结算，先完成后续阶段，最后再补试。", flush=True)
                     break
                 except (ForegroundChanged, CaptureUnavailable, LandingUnconfirmed, CountUnreadable, DeviceDisconnected) as exc:
                     if attempt == 2:
@@ -2570,6 +2591,10 @@ def resume_browsing(phone, trace):
         elif component == [MGAME, MSC_ACTIVITY] and is_exchange_store(image, trace):
             trace.snapshot(phone, "resume-exchange-store", image=image, component=component)
             phone.recover_mgame_main(vision, trace)
+        elif component == [MGAME, MONTH_PAY_ACTIVITY] and is_month_pay_home(image, vision):
+            trace.snapshot(phone, "resume-month-pay", image=image, component=component)
+            if phone.foreground_component() == component:
+                phone.back()
         elif is_ranked_promo(image, trace) or is_store_detail(image, trace):
             trace.snapshot(phone, "resume-in-app", image=image)
             phone.back()
