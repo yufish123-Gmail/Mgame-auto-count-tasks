@@ -536,8 +536,8 @@ def read_ocr(trace, image, filename, *, layout=False, reuse=False):
     return result
 
 
-def read_progress_values(trace, image, filename):
-    output = read_ocr(trace, image, filename)
+def read_progress_values(trace, image, filename, *, reuse=False):
+    output = read_ocr(trace, image, filename, reuse=reuse)
     values = re.findall(r"(?<!\d)(\d{1,2})\s*[/／]\s*(\d{1,2})(?!\d)", output)
     progress = [(int(done), int(total)) for done, total in values]
     return [(done, total) for done, total in progress if 0 <= done <= total <= 30 and total > 0]
@@ -709,13 +709,17 @@ def promo_fullscreen_button(image, activity, trace):
     return None
 
 
+def is_ad_web_store(image, vision):
+    return bool(vision.match(image, "ad_web_store", (340, 112, 745, 233), 0.88))
+
+
 def close_ad_webview(phone, vision, image, trace):
     if phone.foreground_component() != [MGAME, AD_WEBVIEW]:
         return False
     header = (340, 112, 745, 233)
     if vision.match(image, "ad_web_error", header):
         state = "ad-web-error"
-    elif vision.match(image, "ad_web_store", header, 0.88):
+    elif is_ad_web_store(image, vision):
         state = "ad-web-store"
     elif vision.match(image, "ad_web_qqlive", (24, 264, 365, 374), 0.93):
         state = "ad-web-qqlive"
@@ -977,6 +981,23 @@ def is_landing_app(phone, package, landing_apps):
     return package in landing_apps or (package == WECHAT_AD[0] and phone.foreground_component() == WECHAT_AD)
 
 
+def browse_ad_web_store(phone, vision, trace, image, seconds):
+    component = [MGAME, AD_WEBVIEW]
+    duration = seconds + 2
+    deadline = time.monotonic() + duration
+    trace.record("landing", page="ad_web_store", duration=duration)
+    trace.snapshot(phone, "ad-web-store-landing", image=image, component=component)
+    while time.monotonic() < deadline:
+        if phone.foreground_component() != component:
+            raise LandingUnconfirmed("浏览期间已离开站内广告商店。")
+        time.sleep(max(0, min(0.4, deadline - time.monotonic())))
+    if phone.foreground_component() != component:
+        raise LandingUnconfirmed("计时结束时站内广告商店不在前台。")
+    fresh = phone.frame()
+    if not is_ad_web_store(fresh, vision) or not close_ad_webview(phone, vision, fresh, trace):
+        raise LandingUnconfirmed("计时结束时未能确认站内广告商店的退出按钮。")
+
+
 def browse_external(phone, vision, trace, *, seconds=None, unlock_timeout=0):
     landing_apps = LANDING_APPS | PROMO_EXTERNAL_APPS | GOODS_EXTERNAL_APPS
     seconds = vision.task.seconds if seconds is None else seconds
@@ -986,6 +1007,11 @@ def browse_external(phone, vision, trace, *, seconds=None, unlock_timeout=0):
         package = phone.foreground()
         if is_landing_app(phone, package, landing_apps) or package == APP_LOCK:
             break
+        if package == MGAME and vision.task.key == "goods" and phone.foreground_component() == [MGAME, AD_WEBVIEW]:
+            image = phone.frame()
+            if is_ad_web_store(image, vision):
+                browse_ad_web_store(phone, vision, trace, image, seconds)
+                return False
         if package and package != MGAME:
             # A launch activity may transition to the destination or the OS lock screen.
             now = time.monotonic()
@@ -2288,11 +2314,13 @@ def find_app_jump_list(phone, vision, image):
     raise Stop("未能确认跳转登录 APP 的任务区域。")
 
 
-def app_jump_progress(image, title, trace, index):
+def app_jump_progress(image, title, trace):
     _, top, right, bottom = title
+    filename = "app-jump-progress.png"
     values = read_progress_values(trace, crop(image, (right, top - 10, right + 160, bottom + 10)),
-                                  f"app-jump-progress-{index}.png")
+                                  filename, reuse=True)
     if len(values) != 1:
+        trace.ocr_samples.pop(filename, None)
         raise CountUnreadable("未识别到跳转登录 APP 的进度和任务总数。")
     return values[0]
 
@@ -2401,7 +2429,7 @@ def finish_app_jump(phone, vision, trace, attempted):
     task_total = None
     pending = None
     visited = False
-    for index in range(2 * len(APP_JUMP_TARGETS) + 1):
+    for _ in range(2 * len(APP_JUMP_TARGETS) + 1):
         for refresh in range(3):
             image = game60_panel(phone, vision, trace)
             result = find_app_jump_list(phone, vision, image)
@@ -2412,8 +2440,7 @@ def finish_app_jump(phone, vision, trace, attempted):
                     return
                 raise Stop("跳转登录 APP 任务已移出列表，未核对最终进度。")
             image, title = result
-            sample = f"{index}-{refresh}" if refresh else index
-            completed, total = app_jump_progress(image, title, trace, sample)
+            completed, total = app_jump_progress(image, title, trace)
             if task_total is not None and total != task_total:
                 raise Stop(f"跳转登录 APP 的任务总数已变化：{task_total} → {total}。")
             task_total = total

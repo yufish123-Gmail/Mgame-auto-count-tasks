@@ -703,11 +703,29 @@ class AutomationTests(unittest.TestCase):
 
     def test_app_jump_reads_total_from_the_page(self):
         image = helper.np.zeros((125, 280, 3), dtype=helper.np.uint8)
+        self.trace.ocr_samples = {}
         with patch.object(helper, "read_ocr", side_effect=["( 0 / 7 )", "(8/8)", "(8/7)"]):
-            self.assertEqual(helper.app_jump_progress(image, (15, 25, 100, 75), self.trace, 0), (0, 7))
-            self.assertEqual(helper.app_jump_progress(image, (15, 25, 100, 75), self.trace, 1), (8, 8))
+            self.assertEqual(helper.app_jump_progress(image, (15, 25, 100, 75), self.trace), (0, 7))
+            self.assertEqual(helper.app_jump_progress(image, (15, 25, 100, 75), self.trace), (8, 8))
             with self.assertRaises(helper.CountUnreadable):
-                helper.app_jump_progress(image, (15, 25, 100, 75), self.trace, 2)
+                helper.app_jump_progress(image, (15, 25, 100, 75), self.trace)
+
+    def test_app_jump_progress_retries_an_invalid_read_and_reuses_a_valid_one(self):
+        self.trace.directory = Path("runs")
+        self.trace.ocr_samples = {}
+        image = helper.np.zeros((125, 280, 3), dtype=helper.np.uint8)
+        title = (15, 25, 100, 75)
+        with (
+            patch.object(helper, "save_image"),
+            patch.object(helper, "run_command", side_effect=[b"8/7", b"2/7", b"3/7"]) as command,
+        ):
+            with self.assertRaises(helper.CountUnreadable):
+                helper.app_jump_progress(image, title, self.trace)
+            self.assertEqual(helper.app_jump_progress(image, title, self.trace), (2, 7))
+            self.assertEqual(helper.app_jump_progress(image.copy(), title, self.trace), (2, 7))
+            image[55, 110] = 255
+            self.assertEqual(helper.app_jump_progress(image, title, self.trace), (3, 7))
+        self.assertEqual(command.call_count, 3)
 
     def test_app_jump_waits_for_shuqi_startup_then_counts_ten_seconds(self):
         package = helper.APP_JUMP_TARGETS["书旗小说"]
@@ -827,6 +845,34 @@ class AutomationTests(unittest.TestCase):
         self.assertTrue(helper.close_ad_webview(self.phone, self.vision, frame, self.trace))
         self.phone.tap.assert_called_once_with(helper.center(close))
         self.trace.record.assert_called_once_with("ad_webview_closed", state="ad-web-qqlive", point=helper.center(close))
+
+    def test_goods_store_is_timed_in_app_and_rechecked_before_closing(self):
+        self.vision.task = helper.TASKS[1]
+        component = [helper.MGAME, helper.AD_WEBVIEW]
+        self.phone.foreground.return_value = helper.MGAME
+        self.phone.foreground_component.return_value = component
+        initial, fresh = object(), object()
+        self.phone.frame.side_effect = [initial, fresh]
+        clock = Clock()
+
+        with (
+            patch.object(helper, "time", clock),
+            patch.object(helper, "is_ad_web_store", return_value=True) as store,
+            patch.object(helper, "close_ad_webview", return_value=True) as close,
+        ):
+            self.assertFalse(helper.browse_external(self.phone, self.vision, self.trace))
+
+        self.assertEqual(clock.now, 7)
+        self.assertEqual([call.args[0] for call in store.call_args_list], [initial, fresh])
+        close.assert_called_once_with(self.phone, self.vision, fresh, self.trace)
+        self.phone.return_to_mgame.assert_not_called()
+
+    def test_goods_store_leaves_no_close_click_when_timing_is_interrupted(self):
+        self.phone.foreground_component.return_value = [helper.MGAME, "another.Activity"]
+        with patch.object(helper, "time", Clock()), patch.object(helper, "close_ad_webview") as close:
+            with self.assertRaises(helper.LandingUnconfirmed):
+                helper.browse_ad_web_store(self.phone, self.vision, self.trace, object(), 5)
+        close.assert_not_called()
 
     def test_settlement_returns_once_from_the_market_ad_card(self):
         self.phone.frame.side_effect = [helper.ForegroundChanged(), helper.ForegroundChanged(), "reward"]
