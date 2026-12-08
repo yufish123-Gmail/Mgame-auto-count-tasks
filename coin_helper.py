@@ -739,18 +739,25 @@ def close_ad_webview(phone, vision, image, trace):
 
 
 def dismiss_app_start_prompt(phone, trace):
-    if not trace or phone.foreground_component() != APP_START_PROMPT:
-        return False
-    try:
-        image = phone.capture()
-    except CaptureUnavailable:
+    if not trace:
         return False
     left, top, right, bottom = (85, 1750, 1000, 2275)
-    result = read_ocr(trace, crop(image, (left, top, right, bottom)), "app-start-prompt.png", layout=True)
-    lines = [(re.sub(r"\s+", "", line["text"]), line["box"]) for line in json.loads(result)]
-    labels = {label for label, _ in lines}
-    deny_buttons = [box for label, box in lines if label == "拒绝"]
-    if not {"启动应用", "始终允许"} <= labels or len(deny_buttons) != 1:
+    for attempt in range(2):
+        if attempt:
+            time.sleep(0.35)
+        if phone.foreground_component() != APP_START_PROMPT:
+            return False
+        try:
+            image = phone.capture()
+        except CaptureUnavailable:
+            continue
+        result = read_ocr(trace, crop(image, (left, top, right, bottom)), "app-start-prompt.png", layout=True)
+        lines = [(re.sub(r"\s+", "", line["text"]), line["box"]) for line in json.loads(result)]
+        labels = {label for label, _ in lines}
+        deny_buttons = [box for label, box in lines if label == "拒绝"]
+        if {"启动应用", "始终允许"} <= labels and len(deny_buttons) == 1:
+            break
+    else:
         return False
     if phone.foreground_component() != APP_START_PROMPT:
         return False
@@ -775,6 +782,8 @@ def wait_for_page(phone, vision, wanted, timeout=10, trace=None, *, settling=Fal
             image = phone.frame()
         except ForegroundChanged:
             package = phone.foreground()
+            if "promo_landing" in wanted and package == APP_LOCK and dismiss_app_start_prompt(phone, trace):
+                raise LandingUnconfirmed("已关闭广告的启动应用提示，重新核对任务进度。")
             if settling and package == APP_LOCK and not returned_from_lock:
                 trace.snapshot(phone, "settling-app-lock")
                 if not dismiss_app_start_prompt(phone, trace):
@@ -1823,7 +1832,7 @@ def finish_games(phone, vision, trace, *, foreground=False):
 
 def is_store_detail(image, trace, *, lower_tabs=False):
     # Store headers wrap differently, moving the same navigation labels vertically.
-    region = (24, 1930, 700, 2035) if lower_tabs else (24, 1200, 710, 1500)
+    region = (24, 1860, 700, 2035) if lower_tabs else (24, 1200, 710, 1500)
     tabs = crop(image, region)
     gray = cv2.cvtColor(tabs, cv2.COLOR_BGR2GRAY)
     if np.mean(gray > 185) < 0.65:
@@ -2374,6 +2383,8 @@ def visit_app_jump(phone, trace, package):
         foreground = phone.foreground()
         if foreground == APP_LOCK:
             trace.record("app_jump_app_lock", package=package)
+            if dismiss_app_start_prompt(phone, trace):
+                return False
             break
         now = time.monotonic()
         if foreground == package:
@@ -2503,6 +2514,7 @@ def run_stages(phone, trace, task_key, visions, settled, *, foreground_games=Fal
         stages.append(("elephant", f"{ELEPHANT_TASK}浏览 +2", Vision(TASKS[2])))
 
     deferred_browsing = set()
+    unsettled_browsing = []
     deferred_verification = False
     pending_browse_verification = []
     app_jump_attempted = set()
@@ -2551,8 +2563,14 @@ def run_stages(phone, trace, task_key, visions, settled, *, foreground_games=Fal
                         print("跳转奖励暂未刷新，重开美团后重新核对。", flush=True)
                         phone.restart_mgame(vision, trace)
                         continue
-                    if task_key != "all" or key not in {task.key for task in TASKS} or key in deferred_browsing:
+                    if task_key != "all" or key not in {task.key for task in TASKS}:
                         raise
+                    if key in deferred_browsing:
+                        unsettled_browsing.append(label)
+                        deferred = True
+                        trace.record("stage_unsettled", reason=str(exc))
+                        trace.snapshot(phone, "stage-unsettled")
+                        break
                     deferred_browsing.add(key)
                     deferred = True
                     stages.append((key, label, vision))
@@ -2577,6 +2595,8 @@ def run_stages(phone, trace, task_key, visions, settled, *, foreground_games=Fal
         trace.record("stage_finished", stage=key, recoveries=recoveries,
                      elapsed_seconds=round(time.monotonic() - started, 1))
     trace.stage = None
+    if unsettled_browsing:
+        raise RoundUnsettled(f"补扫后仍未结算：{'、'.join(unsettled_browsing)}。")
     if task_key == "all":
         trace.record("all_stages_finished")
         print("自动加次数任务各阶段已处理完毕，请以每项结算和跳过提示为准。", flush=True)
@@ -2599,7 +2619,8 @@ def resume_browsing(phone, trace):
     package = component[0]
     if component in (WECHAT_AD, MARKET_AD_CARD) or package in LANDING_APPS | GOODS_EXTERNAL_APPS | PROMO_EXTERNAL_APPS | {APP_LOCK}:
         trace.snapshot(phone, "resume-external")
-        phone.return_to_mgame()
+        if component != APP_START_PROMPT or not dismiss_app_start_prompt(phone, trace):
+            phone.return_to_mgame()
         deadline = time.monotonic() + 8
         while time.monotonic() < deadline and phone.foreground() != MGAME:
             time.sleep(0.4)
@@ -2638,6 +2659,8 @@ def resume_browsing(phone, trace):
 
 
 def open_game_center(phone, trace):
+    if phone.foreground_component() == APP_START_PROMPT:
+        resume_browsing(phone, trace)
     link_tapped = False
     prompt_tapped = False
     for step in range(8):
@@ -2715,6 +2738,8 @@ def main():
             phone = None if args.image else Phone(args.serial)
             if args.execute:
                 settled = set()
+                if args.task == "appjump" and phone.foreground_component() == APP_START_PROMPT:
+                    resume_browsing(phone, trace)
                 current = resume_browsing(phone, trace) if visions else None
                 for vision in visions:
                     state, _ = observe(current, vision, trace)
@@ -2745,7 +2770,7 @@ def main():
                     title = app_jump_title(image, vision)
                     if not title:
                         raise Stop("当前画面未显示跳转登录 APP 的任务组。")
-                    completed, total = app_jump_progress(image, title, trace, 0)
+                    completed, total = app_jump_progress(image, title, trace)
                     print(f"当前跳转登录 APP 进度 {completed}/{total}。")
                     return 0
                 if args.task in {"games", *TIMED_SECONDS, "timed", "elephant"}:

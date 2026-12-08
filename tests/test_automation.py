@@ -136,6 +136,39 @@ class AutomationTests(unittest.TestCase):
                 else:
                     phone.adb_call.assert_not_called()
 
+    def test_promo_landing_declines_a_confirmed_start_prompt_before_timeout(self):
+        self.phone.frame.side_effect = helper.ForegroundChanged("dialog")
+        self.phone.foreground.return_value = helper.APP_LOCK
+        clock = Clock()
+        with (
+            patch.object(helper, "time", clock),
+            patch.object(helper, "dismiss_app_start_prompt", return_value=True) as dismiss,
+        ):
+            with self.assertRaisesRegex(helper.LandingUnconfirmed, "重新核对任务进度"):
+                helper.wait_for_page(
+                    self.phone, self.vision, {"ad", "promo_landing"}, timeout=18, trace=self.trace,
+                )
+        dismiss.assert_called_once_with(self.phone, self.trace)
+        self.assertEqual(clock.now, 0)
+        self.phone.return_to_mgame.assert_not_called()
+
+    def test_app_start_prompt_allows_one_retry_for_a_late_dialog_frame(self):
+        self.phone.foreground_component.return_value = helper.APP_START_PROMPT
+        self.phone.capture.return_value = helper.np.zeros((2400, 1080, 3), dtype=helper.np.uint8)
+        labels = [
+            {"text": "启动应用", "box": [400, 20, 500, 40]},
+            {"text": "始终允许", "box": [610, 420, 760, 460]},
+            {"text": "拒绝", "box": [170, 415, 270, 459]},
+        ]
+        clock = Clock()
+        with (
+            patch.object(helper, "time", clock),
+            patch.object(helper, "read_ocr", side_effect=["[]", helper.json.dumps(labels)]),
+        ):
+            self.assertTrue(helper.dismiss_app_start_prompt(self.phone, self.trace))
+        self.assertEqual(clock.waits, [0.35])
+        self.phone.adb_call.assert_called_once_with("shell", "input", "tap", "305", "2187")
+
     def test_reward_progress_is_rechecked_before_another_ad_is_opened(self):
         frame = object()
         clock = Clock()
@@ -555,6 +588,22 @@ class AutomationTests(unittest.TestCase):
         self.assertEqual(self.phone.recover_mgame_main.call_count, 2)
         self.assertFalse(any(call.args[0] == "all_stages_finished" for call in self.trace.record.call_args_list))
 
+    def test_unsettled_deferred_browsing_still_allows_another_deferred_stage_to_finish(self):
+        visions = [MagicMock(task=task) for task in helper.TASKS]
+        outcomes = [helper.RoundUnsettled("page"), helper.RoundUnsettled("goods"), None,
+                    helper.RoundUnsettled("page again"), None]
+        with (
+            patch.object(helper, "finish_task", side_effect=outcomes) as finish,
+            patch.object(helper, "finish_games"),
+            patch.object(helper, "finish_browse10"),
+        ):
+            with self.assertRaisesRegex(helper.RoundUnsettled, helper.TASKS[0].name):
+                helper.run_stages(self.phone, self.trace, "all", visions, set())
+        self.assertEqual([call.args[1].task.key for call in finish.call_args_list],
+                         ["page", "goods", "promo", "page", "goods"])
+        self.trace.record.assert_any_call("stage_unsettled", reason="page again")
+        self.assertFalse(any(call.args[0] == "all_stages_finished" for call in self.trace.record.call_args_list))
+
     def test_browse_verification_is_cleared_only_by_the_same_row_settlement(self):
         for same_row in (False, True):
             with self.subTest(same_row=same_row):
@@ -700,6 +749,17 @@ class AutomationTests(unittest.TestCase):
         self.trace.record.assert_called_once_with("app_jump_app_lock", package=package)
         self.phone.adb_call.assert_not_called()
         self.phone.return_to_mgame.assert_called_once()
+
+    def test_app_jump_declines_a_confirmed_prompt_without_counting_the_visit(self):
+        self.phone.foreground.return_value = helper.APP_LOCK
+        with (
+            patch.object(helper, "time", Clock()),
+            patch.object(helper, "dismiss_app_start_prompt", return_value=True) as dismiss,
+        ):
+            self.assertFalse(helper.visit_app_jump(self.phone, self.trace, "com.UCMobile"))
+        dismiss.assert_called_once_with(self.phone, self.trace)
+        self.trace.record.assert_called_once_with("app_jump_app_lock", package="com.UCMobile")
+        self.phone.return_to_mgame.assert_not_called()
 
     def test_app_jump_reads_total_from_the_page(self):
         image = helper.np.zeros((125, 280, 3), dtype=helper.np.uint8)

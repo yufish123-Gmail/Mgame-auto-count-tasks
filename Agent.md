@@ -31,7 +31,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\run.ps1 -OpenGameCenter
 
 ## 当前项目记忆
 
-12 月 8 日以单进程完成 8 个日常阶段，耗时 **33 分 09 秒**，最终 **394 次**。比 12 月 7 日快 **1 分 59 秒**，多完成 1 项 10 秒浏览。独立跳转登录 APP 用时 **3 分 39 秒**，完成 **7/7**，领币次数增至 **411 次**。比较效率时，从首次启动计到最后扫描，保留恢复和续跑时间，并单列任务数量和实际到账。[12 月 8 日回测](项目状态.md#2026-12-08-真机效率回测) · [12 月 7 日回测](项目状态.md#2026-12-07-真机效率回测)
+12 月 9 日回测从启动到最后一组补扫用时 **41 分 43 秒**，含 USB 重连和续跑。6 个日常阶段结算，最终 **190 次**。浏览页面 **0/5**、浏览好物 **1/10**，多次遇到系统启动确认或应用锁，用户选择记录待办并继续游戏中心。独立跳转登录 APP 的 7 个入口均被系统启动确认阻断，复查 **0/7**。记录整轮效率时保留恢复耗时和实际结算量。[12 月 9 日回测](项目状态.md#2026-12-09-真机效率回测) · [12 月 8 日回测](项目状态.md#2026-12-08-真机效率回测)
 
 - **从游戏中心和新版书库返回**。`resume_browsing` 在已知前台活动中确认「玩游戏」「最近在玩」「好游推荐」后返回任务入口，记录 `resume-game-center`。`leave_novel_audio` 使用新版书库标题模板定位页面，再确认暂停键。两条路径均已真机验证。
 - **从兑换商城返回**。`resume_browsing` 在 `MSCActivity` 中核对「兑换记录」「我能兑换的」「价格排序」后调用 `recover_mgame_main`。12 月 5 日真机记录 `resume-exchange-store`，并成功沿「我的 → 领币页 → 加次数」进入任务列表。
@@ -39,10 +39,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\run.ps1 -OpenGameCenter
 - **游戏退出等待**。`return_game60_panel` 在按系统返回满 3 秒、前台仍为游戏容器且右上角退出模板高置信度匹配时提前点退出。其他画面继续走原等待和退场流程。以 `game60_back` 到 `game60_exit_tap` 配对计量，12 月 5 日 9 次平均 9.0 秒，12 月 6 日 11 次平均 5.5 秒。同轮游戏与插屏会影响用时。
 - **腾讯视频广告页**。`close_ad_webview` 新增腾讯视频品牌模板，必须同时确认 `AD_WEBVIEW` 和可见 X，再在结算轮询内退出。以 `ad_webview_closed` 的 `ad-web-qqlive` 核对命中，奖励看后续结算。12 月 6 日取证 `runs/20261206-002310-258470/screen-060-ad-recovery.jpg`，截图回放和离线回归已通过。
 - **重复浏览连续受阻**。`finish_task` 在同一轮连续两次关闭受阻广告且进度未增加时最多重开应用一次，记录 `browse_round_restarting`，重新读取同一任务进度。12 月 8 日在 3/5 真机触发并自动续跑至 5/5。全量任务耗尽该轮尝试时可延后阶段一次，该分支已通过离线测试。
+- **多组重复浏览补扫**。全量流程中已延后的浏览组补扫未结算时，记录 `stage_unsettled` 和现场截图，继续其它待补扫组。最后集中报出未结算项。12 月 9 日原进程停在第一组补扫，本次修复已通过离线回归。
+- **优惠活动落地判断**。`wait_for_page` 在等待落地时遇到已确认的系统启动提示，会拒绝提示并触发原有进度复核。真机记录 `app_start_declined` 后进入该轮的恢复路径。MRN 店铺的导航裁剪覆盖新版标签位置，使用真机截图回放确认识别。
 - **月付与游戏退出**。关闭月付浮层后，`leave_browse10_month` 在新版活动中核对底页标题再返回。`resume_browsing` 也能从同一底页续跑，12 月 7 日真机已从 297 次续领至 299 次。时尚百货城在复杂背景上的白色退出标识由 `game60_exit_capsule` 追加白色轮廓匹配，现场截图回放通过。
 - **跳转登录 APP**。`app_jump_cards` 分列识别 APP 名称并在同列匹配按钮。总数以 `app_jump_progress` 读取的页面为准。12 月 6 日书旗小说真机命中 `app_jump_waiting_for_startup`，开屏结束后重新计 10 秒，随后领取 +2 并核对到 7/7。纯黑等待分支通过离线验证。现场见 `runs/20261206-005857-116686/screen-008-app-jump-startup-ad.jpg`。
 - **APP 名称 OCR 复用**。`app_jump_cards` 复用同一运行中上一次识别结果，条件是两列名称裁剪像素完全一致。按钮状态和坐标每次从新截图匹配。12 月 7 日日志 `runs/20261207-011906-624031/events.jsonl` 记录 20 次 `ocr_reused` 的 `app-jump-cards.png`。最终截图是同目录的 `screen-009-stage-end.jpg`。
 - **APP 进度 OCR 复用**。`app_jump_progress` 仅在进度裁剪像素完全一致时复用上一次有效读数。识别结果不唯一或不合法时清除缓存，下一次重新调用 OCR。12 月 8 日真机日志 `runs/20261208-075132-249659/events.jsonl` 中，`ocr_reused` 的 `app-jump-progress.png` 出现 8 次，名称复用 20 次。最终截图为同目录的 `screen-009-stage-end.jpg`。
+- **APP 启动确认**。`visit_app_jump` 遇到可识别的启动提示时执行系统弹窗的「拒绝」，记录 `app_jump_app_lock`，继续复查列表。12 月 9 日在 `runs/20261209-005115-026397` 实测遍历七个入口，均停在启动确认，进度 0/7。弹窗刚显示时最多追加一次复拍，等待分支通过离线验证。
 - **好物站内应用商店**。在好物广告跳转后的等待中，`browse_external` 用前台 `AD_WEBVIEW` 和应用商店标题识别站内落地。计时结束后复核页面和关闭键。12 月 8 日现场三次进了该页后等待外部应用超时，见 `runs/20261208-071817-862790` 中的 `screen-027-ad-recovery.jpg`、`screen-038-ad-recovery.jpg` 和 `screen-045-ad-recovery.jpg`。新增分支通过截图回放和离线测试，待同版式真机触发。
 - **画中画遮挡**。12 月 4 日芒果 TV 的浮窗挡住「浏览页面领奖励」进度和按钮，首段停在 4/5。用户关闭浮窗后，常用入口按进度续跑到 5/5。重现时核对 `stopped` 和对应截图中的遮挡范围。[画中画现场记录](项目状态.md#2026-12-04-真机效率回测)
 - **广告落地和退出**。`browse_external` 已真机验证微信画布广告活动的精确匹配、计时、返回和 +3 结算。`dismiss_ad` 在新截图已识别到奖励或任务列表时直接交回调用方，记录 `ad_changed_before_dismiss`。确认同一前台广告的关闭键持续被遮挡时，保存截图后使用一次系统返回，记录 `ad_dismiss_back`。启动活动向目标页切换期间的短间隔重新识别已通过离线测试。
@@ -51,7 +54,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\run.ps1 -OpenGameCenter
 - **读数与结算复查**。`timed_count` 优先用 `count-digits.png` 匹配领币次数，歧义时回退到 Windows OCR。12 月 4 日记录 52 次 `reward_count_digits_matched`。`read_progress` 在常用处理失败后尝试识别深色笔画，同一任务的裁剪像素完全相同时才复用。奖励弹窗消失后，列表若仍显示上一轮，`finish_task` 记录 `round_progress_recheck` 并短时复拍。进度和领币次数仍未增加时才转入阶段恢复。该分支待同样延迟再次出现时做真机验证。
 - **游戏回退与补跑**。`return_game60_panel` 确认回到首页活动时，走「我的 → 领币页 → 加次数」，记录 `game60_return_via_main`。12 月 4 日已验证这条路径返回并到账。`finish_games` 在后台计时后查找同一任务行。仍显示「去完成」时记录 `game60_settlement_recheck`，等待 5 秒并复拍，确认仍可执行才前台补跑。下轮触发时用 `game60_confirmed` 核对结果。
 - **待验证与真实到账**。10 秒浏览首次触发验证时保存截图和任务行，记录 `timed_verification_deferred`。同一次执行中补扫时跳过该行的「去完成」。只有同一行实际领取并核对增量后才从待验证记录移除。12 月 1 日真机只出现一次「小象超市专属福利」验证，补扫领到 4 项其他奖励。最后的 `timed_verification_pending` 显示 `pending=1`，退出码 2。现场为 `runs/20261201-001646-679103/screen-104-verification-required.jpg`。
-- **回测和取证**。以 `task_complete`、`game60_confirmed` 和 `timed_confirmed` 核对到账。听书和短剧的连续播放另看 `timed_media_completed`。12 月 8 日留有 32 秒和 62 秒的完整计时，日常最终截图为 `runs/20261208-071817-862790/screen-180-stage-end.jpg`。改动后用项目 `.venv` 跑 `python -m unittest discover -s tests -q` 和 `python -m py_compile coin_helper.py tests/test_automation.py`，并检查 `git diff --check`。当前 77 项离线测试通过。
+- **回测和取证**。以 `task_complete`、`game60_confirmed` 和 `timed_confirmed` 核对到账。连续播放另看 `timed_media_completed`。12 月 9 日听书核对了到账，短剧还核对了前台连续 62 秒；日常最后补扫截图为 `runs/20261209-004656-192624/screen-019-stopped.jpg`。改动后用项目 `.venv` 跑 `python -m unittest discover -s tests -q` 和 `python -m py_compile coin_helper.py tests/test_automation.py`，并检查 `git diff --check`。当前 81 项离线测试通过。
 
 ## 改哪里、怎么验证
 
