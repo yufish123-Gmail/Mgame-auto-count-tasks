@@ -5,7 +5,8 @@ param(
     [string]$Image,
     [string]$Serial,
     [ValidateSet('all', 'page', 'goods', 'promo', 'games', 'browse10', 'play20', 'listen30', 'watch60', 'timed', 'appjump', 'elephant')][string]$Task = 'all',
-    [string]$Python
+    [string]$Python,
+    [switch]$AllowAppLaunch
 )
 
 $ErrorActionPreference = 'Stop'
@@ -28,6 +29,7 @@ foreach ($candidate in $candidates) {
             $arguments = @((Join-Path $PSScriptRoot 'coin_helper.py'), '--task', $Task)
             if ($Serial) { $arguments += @('--serial', $Serial) }
             if ($Execute) { $arguments += '--execute' }
+            if ($AllowAppLaunch) { $arguments += '--allow-app-launch' }
             if ($ReturnMgame) { $arguments += '--return-mgame' }
             if ($OpenGameCenter) { $arguments += '--open-game-center' }
             if ($Image) { $arguments += @('--image', $Image) }

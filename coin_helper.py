@@ -75,6 +75,15 @@ LANDING_APPS = {
     "com.tmall.wireless", "com.taobao.taobao", "com.baidu.netdisk",
     "com.aliyun.tongyi", "com.baidu.BaiduMap", "com.jingdong.app.mall",
 }
+BROWSE_APP_LAUNCH_TARGETS = {
+    "阿里巴巴": "com.alibaba.wireless",
+    "番茄免费小说": "com.dragon.read",
+    "百度地图": "com.baidu.BaiduMap",
+}
+APP_START_NAME_TEMPLATES = {
+    "百度极速版": ("app_start_baidu_lite", (395, 1880, 748, 2080), 0.94),
+    "芒果TV": ("app_start_mangotv", (440, 1910, 690, 2090), 0.91),
+}
 SIZE = (1080, 2400)
 CHANCES = (62, 396, 148, 458)
 PROFILE_COINS_REGION = (850, 735, 1055, 1180)
@@ -598,13 +607,14 @@ def read_progress(image, vision, trace, label):
 
 
 class Trace:
-    def __init__(self, mode):
+    def __init__(self, mode, *, allow_app_launch=False):
         self.directory = ROOT / "runs" / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         self.directory.mkdir(parents=True)
         self.stage = None
         self.screenshot_index = 0
         self.last_progress = None
         self.ocr_samples = {}
+        self.allow_app_launch = allow_app_launch
         self.record("start", mode=mode)
 
     def record(self, event, **fields):
@@ -738,10 +748,32 @@ def close_ad_webview(phone, vision, image, trace):
     return True
 
 
-def dismiss_app_start_prompt(phone, trace):
+def match_app_start_target(image, lines, targets):
+    text = "".join(label for label, _ in lines).casefold().replace("白度极速版", "百度极速版")
+    if "美团想要打开" not in text:
+        return None
+    request = re.search(r"美团想要打开([^,，]+)[,，]是否允许", text)
+    for name, package in targets.items():
+        if request and request[1] == name.casefold():
+            return package
+        if name in APP_START_NAME_TEMPLATES:
+            filename, region, threshold = APP_START_NAME_TEMPLATES[name]
+            title = cv2.cvtColor(crop(image, region), cv2.COLOR_BGR2GRAY)
+            scores = cv2.matchTemplate(title, load_templates()[filename], cv2.TM_CCOEFF_NORMED)
+            if cv2.minMaxLoc(scores)[1] >= threshold:
+                return package
+    return None
+
+
+def respond_to_app_start_prompt(phone, trace, *, launch_targets=None):
     if not trace:
         return False
-    left, top, right, bottom = (85, 1750, 1000, 2275)
+    allow = launch_targets is not None
+    if allow and not trace.allow_app_launch:
+        return False
+    choice = "始终允许" if allow else "拒绝"
+    left, top, right, bottom = (85, 1740, 1000, 2300) if allow else (85, 1750, 1000, 2275)
+    target = None
     for attempt in range(2):
         if attempt:
             time.sleep(0.35)
@@ -754,19 +786,32 @@ def dismiss_app_start_prompt(phone, trace):
         result = read_ocr(trace, crop(image, (left, top, right, bottom)), "app-start-prompt.png", layout=True)
         lines = [(re.sub(r"\s+", "", line["text"]), line["box"]) for line in json.loads(result)]
         labels = {label for label, _ in lines}
-        deny_buttons = [box for label, box in lines if label == "拒绝"]
-        if {"启动应用", "始终允许"} <= labels and len(deny_buttons) == 1:
+        buttons = [box for label, box in lines if label == choice]
+        if not {"启动应用", "始终允许", "拒绝"} <= labels or len(buttons) != 1:
+            continue
+        target = match_app_start_target(image, lines, launch_targets) if allow else None
+        if not allow or target:
             break
     else:
         return False
     if phone.foreground_component() != APP_START_PROMPT:
         return False
-    x, y = center(tuple(round(value) for value in deny_buttons[0]))
+    x, y = center(tuple(round(value) for value in buttons[0]))
     point = (left + x, top + y)
+    if allow and (point[0] < 580 or point[1] < 2080):
+        return False
     phone.adb_call("shell", "input", "tap", *map(str, point))
+    if allow:
+        trace.snapshot(phone, "app-start-allowed", image=image, component=APP_START_PROMPT)
+        trace.record("app_start_allowed", package=target, point=point)
+        return target
     trace.snapshot(phone, "app-start-declined", image=image, component=APP_START_PROMPT)
     trace.record("app_start_declined", point=point)
     return True
+
+
+def dismiss_app_start_prompt(phone, trace):
+    return respond_to_app_start_prompt(phone, trace)
 
 
 def wait_for_page(phone, vision, wanted, timeout=10, trace=None, *, settling=False):
@@ -782,8 +827,12 @@ def wait_for_page(phone, vision, wanted, timeout=10, trace=None, *, settling=Fal
             image = phone.frame()
         except ForegroundChanged:
             package = phone.foreground()
-            if "promo_landing" in wanted and package == APP_LOCK and dismiss_app_start_prompt(phone, trace):
-                raise LandingUnconfirmed("已关闭广告的启动应用提示，重新核对任务进度。")
+            if "promo_landing" in wanted and package == APP_LOCK:
+                if (trace and trace.allow_app_launch and vision.task.key in {"page", "goods"}
+                        and phone.foreground_component() == APP_START_PROMPT):
+                    return None, "promo_external", None
+                if dismiss_app_start_prompt(phone, trace):
+                    raise LandingUnconfirmed("已关闭广告的启动应用提示，重新核对任务进度。")
             if settling and package == APP_LOCK and not returned_from_lock:
                 trace.snapshot(phone, "settling-app-lock")
                 if not dismiss_app_start_prompt(phone, trace):
@@ -971,16 +1020,17 @@ def tap_qqlive_return(phone, vision, trace):
     return True
 
 
-def wait_for_landing_unlock(phone, trace, landing_apps, timeout):
+def wait_for_landing_unlock(phone, trace, landing_apps, timeout, *, announce=True):
     trace.record("app_lock_wait", seconds=timeout)
-    print(f"广告落地页需要在手机上解锁，等待 {timeout} 秒。", flush=True)
+    if announce:
+        print(f"广告落地页需要在手机上解锁，等待 {timeout} 秒。", flush=True)
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         package = phone.foreground()
         if is_landing_app(phone, package, landing_apps):
             trace.record("app_lock_unlocked", package=package)
             return package
-        if package == MGAME:
+        if package == MGAME and announce:
             break
         time.sleep(0.5)
     return APP_LOCK
@@ -1009,6 +1059,9 @@ def browse_ad_web_store(phone, vision, trace, image, seconds):
 
 def browse_external(phone, vision, trace, *, seconds=None, unlock_timeout=0):
     landing_apps = LANDING_APPS | PROMO_EXTERNAL_APPS | GOODS_EXTERNAL_APPS
+    allow_launch = trace.allow_app_launch and vision.task.key in {"page", "goods"}
+    if allow_launch:
+        landing_apps |= BROWSE_APP_LAUNCH_TARGETS.values()
     seconds = vision.task.seconds if seconds is None else seconds
     deadline = time.monotonic() + 10
     unrecognized_since = None
@@ -1033,6 +1086,11 @@ def browse_external(phone, vision, trace, *, seconds=None, unlock_timeout=0):
         time.sleep(0.4)
     else:
         raise LandingUnconfirmed("未确认落地应用，无法开始计时。")
+    if package == APP_LOCK and allow_launch:
+        target = respond_to_app_start_prompt(phone, trace, launch_targets=BROWSE_APP_LAUNCH_TARGETS)
+        if target:
+            package = wait_for_landing_unlock(phone, trace, {target}, 8, announce=False)
+            unlock_timeout = 0
     if package == APP_LOCK and unlock_timeout:
         package = wait_for_landing_unlock(phone, trace, landing_apps, unlock_timeout)
         unlock_timeout = 0
@@ -2383,9 +2441,17 @@ def visit_app_jump(phone, trace, package):
         foreground = phone.foreground()
         if foreground == APP_LOCK:
             trace.record("app_jump_app_lock", package=package)
-            if dismiss_app_start_prompt(phone, trace):
-                return False
-            break
+            if trace.allow_app_launch:
+                names = {name: target for name, target in APP_JUMP_TARGETS.items() if target == package}
+                if package == APP_JUMP_TARGETS["头条极速"]:
+                    names.update({"今日头条极速版": package, "头条极速版": package})
+                target = respond_to_app_start_prompt(phone, trace, launch_targets=names)
+                if target:
+                    foreground = wait_for_landing_unlock(phone, trace, {target}, 8, announce=False)
+            if foreground == APP_LOCK:
+                if dismiss_app_start_prompt(phone, trace):
+                    return False
+                break
         now = time.monotonic()
         if foreground == package:
             if since is None:
@@ -2709,9 +2775,13 @@ def main():
     mode.add_argument("--image", type=Path, help="离线识别指定截图，不连接手机")
     mode.add_argument("--return-mgame", action="store_true", help="从手机桌面和最近任务返回Mgame主界面")
     mode.add_argument("--open-game-center", action="store_true", help="返回并通过游戏中心链接进入首页")
+    parser.add_argument("--allow-app-launch", action="store_true",
+                        help="本次执行可为已核对的任务目标点击系统启动提示的「始终允许」")
     parser.add_argument("--serial", help="ADB USB 真机序列号，省略时选择唯一已授权的真机")
     parser.add_argument("--task", choices=("all", *(task.key for task in TASKS), "games", *TIMED_SECONDS, "timed", "appjump", "elephant"), default="all")
     args = parser.parse_args()
+    if args.allow_app_launch and not args.execute:
+        parser.error("--allow-app-launch 需要与 --execute 一起使用。")
 
     trace = None
     phone = None
@@ -2733,7 +2803,8 @@ def main():
                 phone = Phone(args.serial)
                 open_game_center(phone, trace)
                 return 0
-            trace = Trace("execute" if args.execute else "offline" if args.image else "preview")
+            trace = Trace("execute" if args.execute else "offline" if args.image else "preview",
+                          allow_app_launch=args.allow_app_launch)
             visions = [Vision(task) for task in TASKS if args.task in {"all", task.key}]
             phone = None if args.image else Phone(args.serial)
             if args.execute:

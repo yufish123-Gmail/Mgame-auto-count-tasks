@@ -24,6 +24,7 @@ class AutomationTests(unittest.TestCase):
     def setUp(self):
         self.phone = MagicMock()
         self.trace = MagicMock()
+        self.trace.allow_app_launch = False
         self.vision = MagicMock(task=helper.TASKS[0])
 
     def test_recovery_retries_only_the_current_stage(self):
@@ -168,6 +169,31 @@ class AutomationTests(unittest.TestCase):
             self.assertTrue(helper.dismiss_app_start_prompt(self.phone, self.trace))
         self.assertEqual(clock.waits, [0.35])
         self.phone.adb_call.assert_called_once_with("shell", "input", "tap", "305", "2187")
+
+    def test_app_start_approval_requires_opt_in_and_the_expected_destination(self):
+        package = helper.APP_JUMP_TARGETS["QQ音乐"]
+        targets = {"QQ音乐": package}
+        self.phone.foreground_component.return_value = helper.APP_START_PROMPT
+        self.phone.capture.return_value = helper.np.zeros((2400, 1080, 3), dtype=helper.np.uint8)
+        labels = [
+            {"text": "启 动 应 用", "box": [380, 20, 500, 40]},
+            {"text": "美 团 想 要 打 开 QQ 音 乐， 是 否 允 许？", "box": [70, 190, 750, 230]},
+            {"text": "始 终 允 许", "box": [610, 420, 760, 460]},
+            {"text": "拒 绝", "box": [170, 415, 270, 459]},
+        ]
+        self.assertFalse(helper.respond_to_app_start_prompt(self.phone, self.trace, launch_targets=targets))
+        self.phone.capture.assert_not_called()
+        self.trace.allow_app_launch = True
+        with patch.object(helper, "time", Clock()), patch.object(helper, "read_ocr", return_value=json.dumps(labels)):
+            self.assertFalse(helper.respond_to_app_start_prompt(
+                self.phone, self.trace, launch_targets={"UC浏览器": "com.UCMobile"},
+            ))
+            self.phone.adb_call.assert_not_called()
+            self.assertEqual(
+                helper.respond_to_app_start_prompt(self.phone, self.trace, launch_targets=targets), package,
+            )
+        self.phone.adb_call.assert_called_once_with("shell", "input", "tap", "770", "2180")
+        self.trace.record.assert_any_call("app_start_allowed", package=package, point=(770, 2180))
 
     def test_reward_progress_is_rechecked_before_another_ad_is_opened(self):
         frame = object()
@@ -760,6 +786,29 @@ class AutomationTests(unittest.TestCase):
         dismiss.assert_called_once_with(self.phone, self.trace)
         self.trace.record.assert_called_once_with("app_jump_app_lock", package="com.UCMobile")
         self.phone.return_to_mgame.assert_not_called()
+
+    def test_app_jump_starts_counting_after_the_approved_app_opens(self):
+        package = "com.UCMobile"
+        self.trace.allow_app_launch = True
+        self.phone.foreground.side_effect = [
+            helper.APP_LOCK, *([package] * 30), helper.MGAME,
+        ]
+        clock = Clock()
+
+        def confirm_landing(*_args, **_options):
+            clock.sleep(5)
+            return package
+
+        with (
+            patch.object(helper, "time", clock),
+            patch.object(helper, "respond_to_app_start_prompt", return_value=package) as approve,
+            patch.object(helper, "wait_for_landing_unlock", side_effect=confirm_landing) as landing,
+        ):
+            self.assertTrue(helper.visit_app_jump(self.phone, self.trace, package))
+        approve.assert_called_once_with(self.phone, self.trace, launch_targets={"UC浏览器": package})
+        landing.assert_called_once_with(self.phone, self.trace, {package}, 8, announce=False)
+        self.assertGreaterEqual(clock.now, 15)
+        self.trace.record.assert_any_call("app_jump_visit_elapsed", package=package, seconds=10)
 
     def test_app_jump_reads_total_from_the_page(self):
         image = helper.np.zeros((125, 280, 3), dtype=helper.np.uint8)
