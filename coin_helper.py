@@ -79,6 +79,7 @@ BROWSE_APP_LAUNCH_TARGETS = {
     "阿里巴巴": "com.alibaba.wireless",
     "番茄免费小说": "com.dragon.read",
     "百度地图": "com.baidu.BaiduMap",
+    "快手极速版": "com.kuaishou.nebula",
 }
 APP_START_NAME_TEMPLATES = {
     "百度极速版": ("app_start_baidu_lite", (395, 1880, 748, 2080), 0.94),
@@ -676,11 +677,20 @@ def is_travel_promo(image, trace):
 
 def is_ranked_promo(image, trace):
     banner = crop(image, (120, 295, 1000, 460))
-    blue, _, red = cv2.split(banner)
-    if np.mean((blue > 145) & (red > 70)) < 0.45:
+    blue, green, red = cv2.split(banner)
+    old_layout = np.mean((blue > 145) & (red > 70)) >= 0.45
+    orange_layout = np.mean((red > 220) & (green > 85) & (green < 205) & (blue < 100)) >= 0.45
+    if old_layout:
+        title = read_ocr(trace, banner, "promo-rank-title.png", reuse=True)
+        if re.search(r"好评榜|人气榜|热销榜|排行榜", re.sub(r"\s+", "", title)):
+            return True
+    if not orange_layout:
         return False
-    title = read_ocr(trace, banner, "promo-rank-title.png", reuse=True)
-    return bool(re.search(r"好评榜|人气榜|热销榜|排行榜", re.sub(r"\s+", "", title)))
+    title = read_ocr(trace, crop(image, (198, 301, 883, 417)), "promo-sales-rank-title.png", reuse=True)
+    if "销量榜" not in re.sub(r"\s+", "", title):
+        return False
+    trend = read_ocr(trace, crop(image, (400, 722, 705, 778)), "promo-sales-rank-tab.png", reuse=True)
+    return "趋势榜" in re.sub(r"\s+", "", trend)
 
 
 def promo_fullscreen_button(image, activity, trace):
@@ -908,11 +918,17 @@ def wait_for_page(phone, vision, wanted, timeout=10, trace=None, *, settling=Fal
     raise LandingUnconfirmed(f"等待页面超时，预期 {', '.join(sorted(wanted))}，最后识别为 {state}。")
 
 
-def tap_verified(phone, vision, trace, expected, label="", progress=None):
+def tap_verified(phone, vision, trace, expected, label="", progress=None, *, next_states=()):
     image = phone.frame()
     state, box = observe(image, vision, trace)
+    if next_states and (state != expected or box is None):
+        if state == "unknown":
+            image, state, box = wait_for_page(phone, vision, {expected, *next_states}, timeout=3)
+        if state in next_states:
+            trace.record("entry_already_open", expected=expected, state=state)
+            return image
     if state != expected or box is None:
-        if expected == "task":
+        if expected == "task" or next_states:
             raise LandingUnconfirmed(f"点击前页面已变化：{state}。")
         raise Stop(f"点击前页面已变化：{state}。")
     if progress is not None and read_progress(image, vision, trace, f"{label}-before-tap") != progress:
@@ -960,10 +976,10 @@ def find_task(phone, vision, trace, *, allow_missing=False, page=None):
     if state == "unknown" and phone.open_profile_from_main(image, trace):
         image, state, _ = wait_for_page(phone, vision, {"profile"})
     if state == "profile":
-        tap_verified(phone, vision, trace, "profile")
+        tap_verified(phone, vision, trace, "profile", next_states={"coins"})
         image, state, _ = wait_for_page(phone, vision, {"coins"})
     if state == "coins":
-        tap_verified(phone, vision, trace, "coins")
+        tap_verified(phone, vision, trace, "coins", next_states=listing | rewards)
         image, state, _ = wait_for_page(phone, vision, listing | rewards)
     saw_top = False
     for down in (False, True):
@@ -1611,10 +1627,10 @@ def game60_panel(phone, vision, trace):
         if state not in entrance:
             image, state, _ = wait_for_page(phone, vision, entrance)
     if state == "profile":
-        tap_verified(phone, vision, trace, "profile")
+        tap_verified(phone, vision, trace, "profile", next_states={"coins"})
         _, state, _ = wait_for_page(phone, vision, {"coins"})
     if state == "coins":
-        tap_verified(phone, vision, trace, "coins")
+        tap_verified(phone, vision, trace, "coins", next_states=listing | rewards)
         image, state, _ = wait_for_page(phone, vision, listing | rewards)
         if state in rewards:
             _, (image, state, _) = dismiss_reward(phone, vision, trace)
@@ -1761,6 +1777,7 @@ def return_game60_panel(phone, vision, trace):
     listing = {"list", "task", "task_unavailable"}
     main = MGAME_MAIN.split("/", 1)
     game = [MGAME, GAME_ACTIVITY]
+    update_region = (140, 1020, 950, 1220)
     deadline = time.monotonic() + 18
     back_sent_at = None
     button = None
@@ -1783,8 +1800,10 @@ def return_game60_panel(phone, vision, trace):
                 return game60_panel(phone, vision, trace)
             if component == [MGAME, GAME_AD_COMPACT]:
                 raise Stop("切回后仍显示飞猪插屏。")
-            if (component == game and
-                vision.match(image, "game60_update_prompt", (140, 1020, 950, 1220), 0.92)):
+            if component == game and (
+                vision.match(image, "game60_update_required", update_region, 0.92)
+                or vision.match(image, "game60_update_prompt", update_region, 0.92)
+            ):
                 raise Stop("游戏显示更新提示，改从Mgame主界面恢复。")
             if back_sent_at is None and component in GAME_COMPONENTS and phone.foreground_component() == component:
                 phone.back()

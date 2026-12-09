@@ -31,10 +31,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\run.ps1 -OpenGameCenter
 
 ## 当前项目记忆
 
-12 月 9 日初测含 USB 重连和续跑，6 个日常阶段结算，最终 190 次。上午续跑获用户授权处理启动确认后，「浏览页面」5/5、「浏览好物」10/10，跳转登录 APP 最终 7/7，合计 **244 次**。头条极速版曾列出，后来移出列表，未确认其奖励到账。记录整轮效率时保留恢复耗时和实际结算量。[12 月 9 日回测及补跑](项目状态.md#2026-12-09-真机效率回测) · [12 月 8 日回测](项目状态.md#2026-12-08-真机效率回测)
+12 月 10 日 **8 个日常阶段全部结算**，从首次启动到末轮扫描耗时 **32 分 33 秒**，最终 **337 次**。首轮中止后重新启动，程序随后独立执行。「浏览页面」首段被系统启动提示打断，末尾补扫切换广告后完成 5/5。相比 12 月 8 日完整回测快 36 秒，任务量有差异。记录整轮效率时保留恢复耗时、实际结算量和可比阶段数据。[12 月 10 日回测](项目状态.md#2026-12-10-真机效率回测) · [12 月 9 日回测及补跑](项目状态.md#2026-12-09-真机效率回测)
+
+同日独立 APP 跳转结算 **6/7**，用时 **3 分 04 秒**，次数增至 **349**。剩余猫耳 FM +5 受到系统启动确认影响。复查以 `app_jump_progress`、`app_start_declined` 和最后截图为准。[独立任务证据](项目状态.md#2026-12-10-真机效率回测)
 
 - **从游戏中心和新版书库返回**。`resume_browsing` 在已知前台活动中确认「玩游戏」「最近在玩」「好游推荐」后返回任务入口，记录 `resume-game-center`。`leave_novel_audio` 使用新版书库标题模板定位页面，再确认暂停键。两条路径均已真机验证。
 - **从兑换商城返回**。`resume_browsing` 在 `MSCActivity` 中核对「兑换记录」「我能兑换的」「价格排序」后调用 `recover_mgame_main`。12 月 5 日真机记录 `resume-exchange-store`，并成功沿「我的 → 领币页 → 加次数」进入任务列表。
+- **进任务列表前的切页**。`tap_verified` 可接收 `next_states`。入口快照短时不可识别时，最多复查 3 秒。已确认目标状态时记录 `entry_already_open` 并继续。12 月 10 日首轮在领币页与任务列表之间停止，该现场保存在 `runs/20261210-005815-186774/`，复查分支已通过离线回归。
+- **橙色销量榜**。`is_ranked_promo` 先判断顶部色块，再用两处裁剪复核「销量榜」和「趋势榜」。沿用榜单计时结束复拍确认的规则。正样本为 `runs/20261210-005940-831222/screen-072-ad-recovery.jpg`，两张非榜单截图回放均被排除。
+- **游戏版本弹窗**。`return_game60_panel` 在已确认小游戏前台时匹配新版弹窗文字。如果命中，沿用从主界面恢复的路径，回任务列表核对原任务。`screen-119-game-exit-control.jpg` 和 `screen-120-game-restore.jpg` 已做离线识别，正常游戏与任务列表截图均被排除。
 - **小米启动应用弹窗**。`dismiss_app_start_prompt` 只处理 `ConfirmStartActivity`，从截图复核标题和按钮，点击唯一的「拒绝」并记录 `app_start_declined`。后续仍以列表进度和到账为准。离线回放确认了文字和位置，待带此修复的进程在真机重现弹窗时核对返回和结算。
 - **游戏退出等待**。`return_game60_panel` 在按系统返回满 3 秒、前台仍为游戏容器且右上角退出模板高置信度匹配时提前点退出。其他画面继续走原等待和退场流程。以 `game60_back` 到 `game60_exit_tap` 配对计量，12 月 5 日 9 次平均 9.0 秒，12 月 6 日 11 次平均 5.5 秒。同轮游戏与插屏会影响用时。
 - **腾讯视频广告页**。`close_ad_webview` 新增腾讯视频品牌模板，必须同时确认 `AD_WEBVIEW` 和可见 X，再在结算轮询内退出。以 `ad_webview_closed` 的 `ad-web-qqlive` 核对命中，奖励看后续结算。12 月 6 日取证 `runs/20261206-002310-258470/screen-060-ad-recovery.jpg`，截图回放和离线回归已通过。
@@ -55,7 +60,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\run.ps1 -OpenGameCenter
 - **读数与结算复查**。`timed_count` 优先用 `count-digits.png` 匹配领币次数，歧义时回退到 Windows OCR。12 月 4 日记录 52 次 `reward_count_digits_matched`。`read_progress` 在常用处理失败后尝试识别深色笔画，同一任务的裁剪像素完全相同时才复用。奖励弹窗消失后，列表若仍显示上一轮，`finish_task` 记录 `round_progress_recheck` 并短时复拍。进度和领币次数仍未增加时才转入阶段恢复。该分支待同样延迟再次出现时做真机验证。
 - **游戏回退与补跑**。`return_game60_panel` 确认回到首页活动时，走「我的 → 领币页 → 加次数」，记录 `game60_return_via_main`。12 月 4 日已验证这条路径返回并到账。`finish_games` 在后台计时后查找同一任务行。仍显示「去完成」时记录 `game60_settlement_recheck`，等待 5 秒并复拍，确认仍可执行才前台补跑。下轮触发时用 `game60_confirmed` 核对结果。
 - **待验证与真实到账**。10 秒浏览首次触发验证时保存截图和任务行，记录 `timed_verification_deferred`。同一次执行中补扫时跳过该行的「去完成」。只有同一行实际领取并核对增量后才从待验证记录移除。12 月 1 日真机只出现一次「小象超市专属福利」验证，补扫领到 4 项其他奖励。最后的 `timed_verification_pending` 显示 `pending=1`，退出码 2。现场为 `runs/20261201-001646-679103/screen-104-verification-required.jpg`。
-- **回测和取证**。以 `task_complete`、`game60_confirmed` 和 `timed_confirmed` 核对到账。连续播放另看 `timed_media_completed`。12 月 9 日听书核对了到账，短剧还核对了前台连续 62 秒；日常最后补扫截图为 `runs/20261209-004656-192624/screen-019-stopped.jpg`。改动后用项目 `.venv` 跑 `python -m unittest discover -s tests -q` 和 `python -m py_compile coin_helper.py tests/test_automation.py`，并检查 `git diff --check`。当前 81 项离线测试通过。
+- **回测和取证**。以 `task_complete`、`game60_confirmed` 和 `timed_confirmed` 核对到账。连续播放另看 `timed_media_completed`。12 月 10 日核对了两种媒体的前台连续计时和到账，日常末轮截图为 `runs/20261210-005940-831222/screen-199-stage-end.jpg`。改动后用项目 `.venv` 跑 `python -m unittest discover -s tests -q` 和 `python -m py_compile coin_helper.py tests/test_automation.py`，并检查 `git diff --check`。当前 86 项离线测试通过。
 
 ## 改哪里、怎么验证
 
@@ -67,6 +72,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\run.ps1 -OpenGameCenter
 - 提交前检查 `git diff --check`。代码有变化时先跑 Python 语法检查，再验证改动涉及的阶段。回测报告写明完成进度、实际到账次数、人工介入和日志路径。保留提交所需的局部模板，运行日志、完整截图和本机环境由 `.gitignore` 排除。
 
 ## 优化日志
+
+### 2026-12-10
+
+- 使用短时复查处理入口已打开时的页面状态变化。检查 `entry_already_open` 和后续阶段事件来区分正常续跑与阶段恢复。
+- 以榜单标题和标签共同确认新增版式。只有在明确启用 `-AllowAppLaunch` 且确认美团发起时，才匹配快手极速版的启动提示。
 
 ### 2026-11-27
 

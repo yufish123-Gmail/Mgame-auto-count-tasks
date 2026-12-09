@@ -281,6 +281,20 @@ class AutomationTests(unittest.TestCase):
         self.phone.back.assert_not_called()
         self.assertEqual(clock.waits, [])
 
+    def test_game_return_recovers_immediately_when_an_update_blocks_the_exit(self):
+        self.phone.foreground_component.return_value = [helper.MGAME, helper.GAME_ACTIVITY]
+        self.vision.identify.return_value = ("unknown", None)
+        self.vision.match.side_effect = lambda _image, name, *_args: (
+            (265, 1098, 811, 1152) if name == "game60_update_required" else None
+        )
+        clock = Clock()
+        with patch.object(helper, "time", clock):
+            with self.assertRaisesRegex(helper.Stop, "游戏显示更新提示"):
+                helper.return_game60_panel(self.phone, self.vision, self.trace)
+        self.phone.back.assert_not_called()
+        self.phone.tap.assert_not_called()
+        self.assertEqual(clock.waits, [])
+
     def test_game_return_shortens_the_wait_only_for_a_clear_exit_capsule(self):
         self.phone.foreground_component.return_value = [helper.MGAME, helper.GAME_ACTIVITY]
         self.vision.identify.return_value = ("unknown", None)
@@ -996,6 +1010,16 @@ class AutomationTests(unittest.TestCase):
         self.phone.return_to_mgame.assert_called_once_with()
         self.phone.tap.assert_not_called()
 
+    def test_orange_promo_rank_requires_sales_title_and_trend_tab(self):
+        image = helper.np.full((2400, 1080, 3), (40, 145, 250), dtype=helper.np.uint8)
+        with patch.object(helper, "read_ocr", side_effect=["儿童乐园 销 量 榜", "趋 势 榜"]) as ocr:
+            self.assertTrue(helper.is_ranked_promo(image, self.trace))
+        self.assertEqual([call.args[2] for call in ocr.call_args_list], [
+            "promo-sales-rank-title.png", "promo-sales-rank-tab.png",
+        ])
+        with patch.object(helper, "read_ocr", side_effect=["儿童乐园销量榜", "更多优惠"]):
+            self.assertFalse(helper.is_ranked_promo(image, self.trace))
+
     def test_promo_store_tab_recognition_requires_the_observed_labels(self):
         image = helper.np.full((2400, 1080, 3), 255, dtype=helper.np.uint8)
         with patch.object(helper, "read_ocr", side_effect=["团购 技师 评价 更多推荐", "团购 评价 推荐"]) as ocr:
@@ -1119,9 +1143,24 @@ class AutomationTests(unittest.TestCase):
         ):
             result = helper.game60_panel(self.phone, self.vision, self.trace)
         self.assertIs(result, image)
-        tap.assert_called_once_with(self.phone, self.vision, self.trace, "coins")
+        tap.assert_called_once_with(
+            self.phone, self.vision, self.trace, "coins",
+            next_states={"list", "task", "task_unavailable", "reward", "reward_final"},
+        )
         dismiss.assert_called_once()
         self.assertIn("reward", wait.call_args.args[2])
+
+    def test_coin_entry_rechecks_a_transition_instead_of_stopping_or_tapping_twice(self):
+        destination = object()
+        with (
+            patch.object(helper, "observe", return_value=("unknown", None)),
+            patch.object(helper, "wait_for_page", return_value=(destination, "list", None)) as wait,
+        ):
+            settled = helper.tap_verified(self.phone, self.vision, self.trace, "coins", next_states={"list"})
+        self.assertIs(settled, destination)
+        wait.assert_called_once_with(self.phone, self.vision, {"coins", "list"}, timeout=3)
+        self.phone.tap.assert_not_called()
+        self.trace.record.assert_called_once_with("entry_already_open", expected="coins", state="list")
 
     def test_fullscreen_ad_button_requires_both_instruction_and_label(self):
         image = helper.np.zeros((2400, 1080, 3), dtype=helper.np.uint8)
