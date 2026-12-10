@@ -237,14 +237,12 @@ class AutomationTests(unittest.TestCase):
 
     def test_wechat_landing_recognition_requires_the_confirmed_ad_activity(self):
         package = helper.WECHAT_AD[0]
-        self.phone.foreground_component.side_effect = [helper.WECHAT_AD, [package, "com.tencent.mm.ui.LauncherUI"]]
-        self.assertTrue(helper.is_landing_app(self.phone, package, helper.LANDING_APPS))
-        self.assertFalse(helper.is_landing_app(self.phone, package, helper.LANDING_APPS))
+        self.assertTrue(helper.is_landing_app(helper.WECHAT_AD, helper.LANDING_APPS))
+        self.assertFalse(helper.is_landing_app([package, "com.tencent.mm.ui.LauncherUI"], helper.LANDING_APPS))
 
     def test_external_ad_waits_for_the_confirmed_activity_before_starting_the_timer(self):
         clock = Clock()
         package = helper.WECHAT_AD[0]
-        self.phone.foreground.return_value = package
         self.phone.foreground_component.side_effect = lambda: (
             [package, "com.tencent.mm.ui.LauncherUI"] if clock.now < 0.4 else helper.WECHAT_AD
         )
@@ -254,6 +252,30 @@ class AutomationTests(unittest.TestCase):
         self.assertGreaterEqual(clock.now, 7.4)
         self.assertLess(clock.now, 7.8)
         self.phone.return_to_mgame.assert_called_once_with()
+
+    def test_novel_ad_requires_the_observed_activity_and_task(self):
+        package = helper.BROWSE_NOVEL_AD[0]
+        self.trace.allow_app_launch = False
+        for key, component, expected in (
+            (0, helper.BROWSE_NOVEL_AD, True),
+            (1, helper.BROWSE_NOVEL_AD, True),
+            (1, [package, "other.Activity"], False),
+            (2, helper.BROWSE_NOVEL_AD, False),
+        ):
+            with self.subTest(task=key, component=component):
+                self.phone.reset_mock()
+                self.vision.task = helper.TASKS[key]
+                self.phone.foreground_component.return_value = component
+                clock = Clock()
+                with patch.object(helper, "time", clock):
+                    if expected:
+                        self.assertFalse(helper.browse_external(self.phone, self.vision, self.trace))
+                        self.assertGreaterEqual(clock.now, self.vision.task.seconds + 2)
+                        self.phone.return_to_mgame.assert_called_once_with()
+                    else:
+                        with self.assertRaises(helper.LandingUnconfirmed):
+                            helper.browse_external(self.phone, self.vision, self.trace)
+                        self.phone.return_to_mgame.assert_not_called()
 
     def test_live_exit_closes_the_visible_layers_before_the_room(self):
         products, follow, room = object(), object(), object()
@@ -280,6 +302,20 @@ class AutomationTests(unittest.TestCase):
         self.trace.record.assert_called_once_with("game60_return_via_main")
         self.phone.back.assert_not_called()
         self.assertEqual(clock.waits, [])
+
+    def test_game_return_closes_only_the_confirmed_coupon_layer(self):
+        component = [helper.MGAME, helper.GAME_ACTIVITY]
+        self.phone.foreground_component.return_value = component
+        self.vision.identify.side_effect = [("unknown", None), ("list", None)]
+        targets = {"game60_coupon_banner": (57, 140, 316, 207), "game60_coupon_dismiss": (290, 421, 791, 502)}
+        self.vision.match.side_effect = lambda _image, name, *_args: targets.get(name)
+        with patch.object(helper, "time", Clock()):
+            helper.return_game60_panel(self.phone, self.vision, self.trace)
+        self.phone.tap.assert_called_once_with((540, 461))
+        self.phone.back.assert_not_called()
+        self.trace.snapshot.assert_called_once_with(
+            self.phone, "game-coupon-dismissed", image=self.phone.frame.return_value, component=component,
+        )
 
     def test_game_return_recovers_immediately_when_an_update_blocks_the_exit(self):
         self.phone.foreground_component.return_value = [helper.MGAME, helper.GAME_ACTIVITY]
@@ -972,7 +1008,6 @@ class AutomationTests(unittest.TestCase):
     def test_goods_store_is_timed_in_app_and_rechecked_before_closing(self):
         self.vision.task = helper.TASKS[1]
         component = [helper.MGAME, helper.AD_WEBVIEW]
-        self.phone.foreground.return_value = helper.MGAME
         self.phone.foreground_component.return_value = component
         initial, fresh = object(), object()
         self.phone.frame.side_effect = [initial, fresh]
@@ -1019,6 +1054,25 @@ class AutomationTests(unittest.TestCase):
         ])
         with patch.object(helper, "read_ocr", side_effect=["儿童乐园销量榜", "更多优惠"]):
             self.assertFalse(helper.is_ranked_promo(image, self.trace))
+
+    def test_promo_activity_restriction_is_reported_without_waiting_or_clicking(self):
+        component = [helper.MGAME, helper.GAME_ACTIVITY]
+        self.phone.foreground_component.return_value = component
+        self.vision.match.side_effect = lambda _, name, *_args: (
+            (182, 511, 901, 635) if name == "promo_activity_restricted" else None
+        )
+        clock = Clock()
+        with (
+            patch.object(helper, "time", clock),
+            patch.object(helper, "observe", return_value=("unknown", None)),
+        ):
+            with self.assertRaisesRegex(helper.LandingUnconfirmed, "暂不支持参与此活动"):
+                helper.wait_for_page(self.phone, self.vision, {"ad", "promo_landing"}, timeout=18, trace=self.trace)
+        self.trace.snapshot.assert_called_once_with(
+            self.phone, "promo-activity-restricted", image=self.phone.frame.return_value, component=component,
+        )
+        self.phone.tap.assert_not_called()
+        self.assertEqual(clock.waits, [])
 
     def test_promo_store_tab_recognition_requires_the_observed_labels(self):
         image = helper.np.full((2400, 1080, 3), 255, dtype=helper.np.uint8)

@@ -47,6 +47,7 @@ DOUYIN_OPEN_BUTTON = (215, 2120, 870, 2230)
 PROMO_VIDEO_END_BUTTON = (433, 1325, 647, 1434)
 PROMO_EXTERNAL_APPS = {"com.dianping.v1"}
 WECHAT_AD = ["com.tencent.mm", "com.tencent.mm.plugin.sns.ad.landingpage.ui.activity.DynamicCanvasPageUI"]
+BROWSE_NOVEL_AD = ["com.dragon.read", "com.dragon.read.pages.main.MainFragmentActivity"]
 GOODS_EXTERNAL_APPS = {
     "com.qiyi.video", "com.UCMobile", "com.tencent.qqlive", DOUYIN_PACKAGE,
     "com.ss.android.article.lite", "cn.missevan", "com.sina.weibo",
@@ -895,6 +896,12 @@ def wait_for_page(phone, vision, wanted, timeout=10, trace=None, *, settling=Fal
                 if promo_fullscreen_button(image, component[1], trace):
                     return image, "promo_fullscreen_ad", None
             elif component == [MGAME, GAME_ACTIVITY] and vision.match(
+                image, "promo_activity_restricted", (150, 470, 945, 666), 0.93
+            ):
+                if trace:
+                    trace.snapshot(phone, "promo-activity-restricted", image=image, component=component)
+                raise LandingUnconfirmed("平台提示暂不支持参与此活动，返回任务列表核对进度。")
+            elif component == [MGAME, GAME_ACTIVITY] and vision.match(
                 image, "promo_farm", (121, 755, 620, 958)
             ):
                 return image, "promo_farm", None
@@ -1042,8 +1049,9 @@ def wait_for_landing_unlock(phone, trace, landing_apps, timeout, *, announce=Tru
         print(f"广告落地页需要在手机上解锁，等待 {timeout} 秒。", flush=True)
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        package = phone.foreground()
-        if is_landing_app(phone, package, landing_apps):
+        component = phone.foreground_component()
+        package = component[0]
+        if is_landing_app(component, landing_apps):
             trace.record("app_lock_unlocked", package=package)
             return package
         if package == MGAME and announce:
@@ -1052,8 +1060,8 @@ def wait_for_landing_unlock(phone, trace, landing_apps, timeout, *, announce=Tru
     return APP_LOCK
 
 
-def is_landing_app(phone, package, landing_apps):
-    return package in landing_apps or (package == WECHAT_AD[0] and phone.foreground_component() == WECHAT_AD)
+def is_landing_app(component, landing_apps, *, allow_novel=False):
+    return component[0] in landing_apps or component == WECHAT_AD or (allow_novel and component == BROWSE_NOVEL_AD)
 
 
 def browse_ad_web_store(phone, vision, trace, image, seconds):
@@ -1075,17 +1083,19 @@ def browse_ad_web_store(phone, vision, trace, image, seconds):
 
 def browse_external(phone, vision, trace, *, seconds=None, unlock_timeout=0):
     landing_apps = LANDING_APPS | PROMO_EXTERNAL_APPS | GOODS_EXTERNAL_APPS
-    allow_launch = trace.allow_app_launch and vision.task.key in {"page", "goods"}
+    repeated_browse = vision.task.key in {"page", "goods"}
+    allow_launch = trace.allow_app_launch and repeated_browse
     if allow_launch:
         landing_apps |= BROWSE_APP_LAUNCH_TARGETS.values()
     seconds = vision.task.seconds if seconds is None else seconds
     deadline = time.monotonic() + 10
     unrecognized_since = None
     while time.monotonic() < deadline:
-        package = phone.foreground()
-        if is_landing_app(phone, package, landing_apps) or package == APP_LOCK:
+        component = phone.foreground_component()
+        package = component[0]
+        if is_landing_app(component, landing_apps, allow_novel=repeated_browse) or package == APP_LOCK:
             break
-        if package == MGAME and vision.task.key == "goods" and phone.foreground_component() == [MGAME, AD_WEBVIEW]:
+        if vision.task.key == "goods" and component == [MGAME, AD_WEBVIEW]:
             image = phone.frame()
             if is_ad_web_store(image, vision):
                 browse_ad_web_store(phone, vision, trace, image, seconds)
@@ -1117,7 +1127,8 @@ def browse_external(phone, vision, trace, *, seconds=None, unlock_timeout=0):
         until = started + seconds + 2
         last_allowed = time.monotonic()
         while time.monotonic() < until:
-            foreground = phone.foreground()
+            component = phone.foreground_component()
+            foreground = component[0]
             if foreground == APP_LOCK:
                 if unlock_timeout:
                     foreground = wait_for_landing_unlock(phone, trace, landing_apps, unlock_timeout)
@@ -1125,10 +1136,12 @@ def browse_external(phone, vision, trace, *, seconds=None, unlock_timeout=0):
                 if foreground == APP_LOCK:
                     package = APP_LOCK
                     break
+                component = phone.foreground_component()
+                foreground = component[0]
                 package = foreground
                 last_allowed = time.monotonic()
                 until = last_allowed + seconds + 2
-            if is_landing_app(phone, foreground, landing_apps):
+            if is_landing_app(component, landing_apps, allow_novel=repeated_browse):
                 last_allowed = time.monotonic()
                 if foreground != package:
                     trace.record("landing_changed", previous=package, package=foreground)
@@ -1137,8 +1150,10 @@ def browse_external(phone, vision, trace, *, seconds=None, unlock_timeout=0):
             elif foreground is not None or time.monotonic() - last_allowed > 1.5:
                 raise LandingUnconfirmed(f"浏览期间前台应用变化：{foreground}。")
             time.sleep(0.35)
-        if package != APP_LOCK and (phone.foreground() != package or not is_landing_app(phone, package, landing_apps)):
-            raise LandingUnconfirmed("计时结束时广告落地页不在前台。")
+        if package != APP_LOCK:
+            component = phone.foreground_component()
+            if component[0] != package or not is_landing_app(component, landing_apps, allow_novel=repeated_browse):
+                raise LandingUnconfirmed("计时结束时广告落地页不在前台。")
     if package == APP_LOCK:
         trace.record("app_lock_return")
         if dismiss_app_start_prompt(phone, trace):
@@ -1780,6 +1795,7 @@ def return_game60_panel(phone, vision, trace):
     update_region = (140, 1020, 950, 1220)
     deadline = time.monotonic() + 18
     back_sent_at = None
+    coupon_dismissed = False
     button = None
     while time.monotonic() < deadline:
         component = phone.foreground_component()
@@ -1800,8 +1816,20 @@ def return_game60_panel(phone, vision, trace):
                 return game60_panel(phone, vision, trace)
             if component == [MGAME, GAME_AD_COMPACT]:
                 raise Stop("切回后仍显示飞猪插屏。")
+            if component == game and not coupon_dismissed and vision.match(
+                image, "game60_coupon_banner", (38, 118, 347, 225), 0.93
+            ):
+                dismiss = vision.match(image, "game60_coupon_dismiss", (240, 397, 840, 523), 0.93)
+                if dismiss and phone.foreground_component() == game:
+                    phone.tap(center(dismiss))
+                    trace.snapshot(phone, "game-coupon-dismissed", image=image, component=game)
+                    coupon_dismissed = True
+                    back_sent_at = None
+                    deadline = max(deadline, time.monotonic() + 6)
+                    continue
             if component == game and (
                 vision.match(image, "game60_update_required", update_region, 0.92)
+                or vision.match(image, "game60_update_ready", update_region, 0.92)
                 or vision.match(image, "game60_update_prompt", update_region, 0.92)
             ):
                 raise Stop("游戏显示更新提示，改从Mgame主界面恢复。")
@@ -2702,7 +2730,7 @@ def is_exchange_store(image, trace):
 def resume_browsing(phone, trace):
     component = phone.foreground_component()
     package = component[0]
-    if component in (WECHAT_AD, MARKET_AD_CARD) or package in LANDING_APPS | GOODS_EXTERNAL_APPS | PROMO_EXTERNAL_APPS | {APP_LOCK}:
+    if component in (WECHAT_AD, MARKET_AD_CARD, BROWSE_NOVEL_AD) or package in LANDING_APPS | GOODS_EXTERNAL_APPS | PROMO_EXTERNAL_APPS | {APP_LOCK}:
         trace.snapshot(phone, "resume-external")
         if component != APP_START_PROMPT or not dismiss_app_start_prompt(phone, trace):
             phone.return_to_mgame()
