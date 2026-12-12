@@ -11,7 +11,7 @@ import sys
 import time
 from dataclasses import dataclass
 from datetime import datetime
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 
 import cv2
@@ -141,6 +141,13 @@ class TaskRowMoved(Stop):
 
 class CountUnreadable(Stop):
     pass
+
+
+class RewardUnconfirmed(Stop):
+    def __init__(self, before, reward, observed):
+        self.observed = observed
+        last = observed if observed is not None else "无法识别"
+        super().__init__(f"未确认领奖 +{reward}，原次数 {before}，最后读数 {last}。")
 
 
 class DeviceDisconnected(Stop):
@@ -676,6 +683,10 @@ def is_travel_promo(image, trace):
     return "境外酒店" in re.sub(r"\s+", "", title)
 
 
+def is_lowprice_promo(image, vision):
+    return bool(vision.match(image, "promo_lowprice", (75, 110, 360, 230), 0.90))
+
+
 def is_ranked_promo(image, trace):
     banner = crop(image, (120, 295, 1000, 460))
     blue, green, red = cv2.split(banner)
@@ -845,8 +856,8 @@ def wait_for_page(phone, vision, wanted, timeout=10, trace=None, *, settling=Fal
                 if dismiss_app_start_prompt(phone, trace):
                     raise LandingUnconfirmed("已关闭广告的启动应用提示，重新核对任务进度。")
             if settling and package == APP_LOCK and not returned_from_lock:
-                trace.snapshot(phone, "settling-app-lock")
-                if not dismiss_app_start_prompt(phone, trace):
+                if not dismiss_app_start_prompt(phone, trace) and phone.foreground() == APP_LOCK:
+                    trace.snapshot(phone, "settling-app-lock")
                     phone.return_to_mgame()
                 returned_from_lock = True
                 wanted = wanted | {"ad"}
@@ -888,10 +899,17 @@ def wait_for_page(phone, vision, wanted, timeout=10, trace=None, *, settling=Fal
                 state = "promo_landing"
             elif component == [MGAME, PROMO_WEBVIEW] and is_travel_promo(image, trace):
                 return image, "promo_travel", None
-            elif component == [MGAME, PROMO_WEBVIEW] and vision.match(image, "promo_lowprice", (75, 110, 360, 230), 0.90):
+            elif component[0] == MGAME and component[1] in {PROMO_WEBVIEW, GAME_ACTIVITY} and is_lowprice_promo(image, vision):
                 return image, "promo_lowprice", None
             elif component == [MGAME, PROMO_LIVE]:
                 return image, "promo_live", None
+            elif trace and component[0] == MGAME and component[1] in BROWSE_VERIFICATION_ACTIVITIES:
+                close = vision.match(image, "elephant_verification_close", (880, 655, 1030, 976), 0.94)
+                if close and phone.foreground_component() == component:
+                    trace.snapshot(phone, "promo-verification-dismissed", image=image, component=component)
+                    phone.tap(center(close))
+                    trace.record("verification_dismissed", activity=component[1], point=center(close))
+                    raise LandingUnconfirmed("优惠活动出现验证，已关闭并返回任务列表核对进度。")
             elif component[0] == MGAME and trace and component[1] in {PROMO_PORTRAIT_AD, PROMO_VIDEO_AD, PROMO_SIGMOB_AD}:
                 if promo_fullscreen_button(image, component[1], trace):
                     return image, "promo_fullscreen_ad", None
@@ -1097,6 +1115,8 @@ def browse_external(phone, vision, trace, *, seconds=None, unlock_timeout=0):
             break
         if vision.task.key == "goods" and component == [MGAME, AD_WEBVIEW]:
             image = phone.frame()
+            if vision.match(image, "ad_web_error", (340, 112, 745, 233)):
+                raise LandingUnconfirmed("广告落地页显示网页无法打开，返回任务列表核对进度。")
             if is_ad_web_store(image, vision):
                 browse_ad_web_store(phone, vision, trace, image, seconds)
                 return False
@@ -1122,8 +1142,8 @@ def browse_external(phone, vision, trace, *, seconds=None, unlock_timeout=0):
         unlock_timeout = 0
     started = time.monotonic()
     trace.record("landing", package=package)
-    trace.snapshot(phone, "app-lock" if package == APP_LOCK else "external-landing")
     if package != APP_LOCK:
+        trace.snapshot(phone, "external-landing")
         until = started + seconds + 2
         last_allowed = time.monotonic()
         while time.monotonic() < until:
@@ -1158,6 +1178,7 @@ def browse_external(phone, vision, trace, *, seconds=None, unlock_timeout=0):
         trace.record("app_lock_return")
         if dismiss_app_start_prompt(phone, trace):
             return True
+        trace.snapshot(phone, "app-lock")
     elif package == "com.tencent.qqlive" and tap_qqlive_return(phone, vision, trace):
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline:
@@ -1260,10 +1281,12 @@ def browse_promo_page(phone, vision, trace, *, page="promo_landing", seconds=Non
     activity = {
         "promo_travel": PROMO_WEBVIEW, "promo_live": PROMO_LIVE, "promo_farm": GAME_ACTIVITY,
         "promo_attraction": PROMO_ATTRACTION,
-        "promo_lowprice": PROMO_WEBVIEW, "promo_store": MRN_BASE_ACTIVITY,
+        "promo_store": MRN_BASE_ACTIVITY,
     }.get(page)
-    if page == "promo_rank":
+    if page in {"promo_rank", "promo_lowprice"}:
         activity = phone.foreground_component()[1]
+    if page == "promo_lowprice" and activity not in {PROMO_WEBVIEW, GAME_ACTIVITY}:
+        raise LandingUnconfirmed("未确认低价好物页仍在前台。")
     deadline = time.monotonic() + duration
     while True:
         if activity:
@@ -1281,6 +1304,8 @@ def browse_promo_page(phone, vision, trace, *, page="promo_landing", seconds=Non
                 raise LandingUnconfirmed("计时结束时无法确认境外酒店活动页。")
             if page == "promo_rank" and not is_ranked_promo(phone.frame(), trace):
                 raise LandingUnconfirmed("计时结束时无法确认活动榜单。")
+            if page == "promo_lowprice" and not is_lowprice_promo(phone.frame(), vision):
+                raise LandingUnconfirmed("计时结束时无法确认低价好物页。")
             if page == "promo_store" and (
                 not is_store_detail(phone.frame(), trace, lower_tabs=True)
                 or phone.foreground_component() != [MGAME, MRN_BASE_ACTIVITY]
@@ -1616,7 +1641,7 @@ def confirm_reward_count(capture, trace, tag, before, reward, timeout):
             return image, after
         trace.record("reward_count_retry", check=tag, attempt=attempt, expected=expected, observed=after)
         if time.monotonic() >= deadline:
-            raise Stop(f"未确认领奖 +{reward}，原次数 {before}，最后读数 {after if after is not None else '无法识别'}。")
+            raise RewardUnconfirmed(before, reward, after)
         time.sleep(0.5)
 
 
@@ -1788,6 +1813,14 @@ def game60_exit_capsule(vision, image, minimum):
             or vision.match(image, "game60_exit_capsule", region, minimum, white_mask=True))
 
 
+def game60_coupon_close(vision, image):
+    if vision.match(image, "game60_coupon_banner", (38, 118, 347, 225), 0.93):
+        return vision.match(image, "game60_coupon_dismiss", (240, 397, 840, 523), 0.93)
+    if vision.match(image, "game60_welcome_coupon_title", (280, 910, 790, 1060), 0.93):
+        return vision.match(image, "game60_welcome_coupon_close", (460, 1825, 620, 2015), 0.93)
+    return None
+
+
 def return_game60_panel(phone, vision, trace):
     listing = {"list", "task", "task_unavailable"}
     main = MGAME_MAIN.split("/", 1)
@@ -1816,10 +1849,8 @@ def return_game60_panel(phone, vision, trace):
                 return game60_panel(phone, vision, trace)
             if component == [MGAME, GAME_AD_COMPACT]:
                 raise Stop("切回后仍显示飞猪插屏。")
-            if component == game and not coupon_dismissed and vision.match(
-                image, "game60_coupon_banner", (38, 118, 347, 225), 0.93
-            ):
-                dismiss = vision.match(image, "game60_coupon_dismiss", (240, 397, 840, 523), 0.93)
+            if component == game and not coupon_dismissed:
+                dismiss = game60_coupon_close(vision, image)
                 if dismiss and phone.foreground_component() == game:
                     phone.tap(center(dismiss))
                     trace.snapshot(phone, "game-coupon-dismissed", image=image, component=game)
@@ -2366,9 +2397,20 @@ def finish_browse10(phone, vision, trace, rule="browse10", *, continue_after_ver
             recover_ad_round(phone, vision, trace, exc)
             image = game60_panel(phone, vision, trace)
             continue
-        image, after = confirm_reward_count(
-            lambda: game60_panel(phone, vision, trace), trace, f"{rule}-{index}-after", before, reward, timeout=10,
-        )
+        tag = f"{rule}-{index}-after"
+        capture = partial(game60_panel, phone, vision, trace)
+        try:
+            image, after = confirm_reward_count(capture, trace, tag, before, reward, timeout=10)
+        except RewardUnconfirmed as exc:
+            if rule != "browse10" or exc.observed != before:
+                raise
+            try:
+                tap_browse10_row(phone, vision, trace, icon, "claim", reward, rule, expected_count=before)
+            except TaskRowMoved:
+                image, after = confirm_reward_count(capture, trace, tag + "-refreshed", before, reward, timeout=2)
+            else:
+                trace.record("timed_claim_retried", rule=rule, before=before, reward=reward)
+                image, after = confirm_reward_count(capture, trace, tag + "-retry", before, reward, timeout=10)
         completed.append(icon)
         if pending_claim is not None:
             del pending[pending_claim]
@@ -2382,7 +2424,7 @@ def finish_browse10(phone, vision, trace, rule="browse10", *, continue_after_ver
     raise Stop("达到浏览任务的单次执行上限。")
 
 
-def tap_browse10_row(phone, vision, trace, icon, action, reward, rule="browse10"):
+def tap_browse10_row(phone, vision, trace, icon, action, reward, rule="browse10", *, expected_count=None):
     image = phone.frame()
     rows = [row for row in browse10_rows(vision, image, rule)
             if row[1] == action and matches_browse10(image, row[0], icon)]
@@ -2397,6 +2439,11 @@ def tap_browse10_row(phone, vision, trace, icon, action, reward, rule="browse10"
     if len(latest) != 1:
         raise TaskRowMoved("列表仍在变化，未能确认任务按钮的位置。")
     y, _, button = latest[0]
+    if expected_count is not None and (
+        timed_count(fresh, trace, f"{rule}-retry-before") != expected_count
+        or browse10_reward(fresh, y, vision, trace, rule) != reward
+    ):
+        raise TaskRowMoved("领币次数或原任务奖励已变化，重新核对到账。")
     phone.tap(center(button))
     trace.record("timed_tap", rule=rule, action=action, reward=reward, point=center(button))
     save_image(trace.directory / f"{rule}-{action}-row.png", crop(fresh, (35, y - 73, 1045, y + 45)))

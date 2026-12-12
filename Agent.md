@@ -31,6 +31,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\run.ps1 -OpenGameCenter
 
 ## 当前项目记忆
 
+12 月 12 日 **8 个日常阶段全部结算**，页面次数 **201 → 332**。含续跑共 **36 分 37 秒**，比 12 月 11 日长 1 分 40 秒。两天同为 8 项 60 秒游戏，当天阶段耗时降至 726.3 秒。优先关注优惠活动新弹窗耗时和 10 秒浏览领奖停在原次数的场景。[12 月 12 日回测](项目状态.md#2026-12-12-真机效率回测)
+
+同日独立 APP 跳转完成 **8/8**，用时 **3 分 47 秒**，次数 **332 → 351**。本轮多出头条极速版且已核对到账。末图 `runs/20261212-094013-148817/screen-010-stage-end.jpg`。
+
 12 月 11 日单进程 **34 分 57 秒**，**8 个日常阶段全部结算**，领币次数 **132 → 261**。比前一天长 2 分 24 秒，60 秒游戏由 6 项增至 8 项且发生界面恢复。相同轮数的好物和优惠活动耗时缩短。当天浏览识别和游戏退出优化已用截图回放及离线测试核对，主跑进程使用启动时的版本。[12 月 11 日回测](项目状态.md#2026-12-11-真机效率回测)
 
 同日独立 APP 跳转 **7/7**，用时 **3 分 08 秒**，领币次数 **261 → 278**。猫耳 FM 本轮 +5 已核对到账，使用默认启动确认策略。最终截图为 `runs/20261211-010258-730296/screen-009-stage-end.jpg`。
@@ -64,7 +68,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\run.ps1 -OpenGameCenter
 - **读数与结算复查**。`timed_count` 优先用 `count-digits.png` 匹配领币次数，歧义时回退到 Windows OCR。12 月 4 日记录 52 次 `reward_count_digits_matched`。`read_progress` 在常用处理失败后尝试识别深色笔画，同一任务的裁剪像素完全相同时才复用。奖励弹窗消失后，列表若仍显示上一轮，`finish_task` 记录 `round_progress_recheck` 并短时复拍。进度和领币次数仍未增加时才转入阶段恢复。该分支待同样延迟再次出现时做真机验证。
 - **游戏回退与补跑**。`return_game60_panel` 确认回到首页活动时，走「我的 → 领币页 → 加次数」，记录 `game60_return_via_main`。12 月 4 日已验证这条路径返回并到账。`finish_games` 在后台计时后查找同一任务行。仍显示「去完成」时记录 `game60_settlement_recheck`，等待 5 秒并复拍，确认仍可执行才前台补跑。下轮触发时用 `game60_confirmed` 核对结果。
 - **待验证与真实到账**。10 秒浏览首次触发验证时保存截图和任务行，记录 `timed_verification_deferred`。同一次执行中补扫时跳过该行的「去完成」。只有同一行实际领取并核对增量后才从待验证记录移除。12 月 1 日真机只出现一次「小象超市专属福利」验证，补扫领到 4 项其他奖励。最后的 `timed_verification_pending` 显示 `pending=1`，退出码 2。现场为 `runs/20261201-001646-679103/screen-104-verification-required.jpg`。
-- **回测和取证**。以 `task_complete`、`game60_confirmed` 和 `timed_confirmed` 核对到账。连续播放另看 `timed_media_completed`。12 月 11 日继续核对了两种媒体的前台连续计时和到账，日常末轮截图为 `runs/20261211-002723-058672/screen-198-stage-end.jpg`。改动后用项目 `.venv` 跑 `python -m unittest discover -s tests -q` 和 `python -m py_compile coin_helper.py tests/test_automation.py`，并检查 `git diff --check`。当前 89 项离线测试通过。
+- **回测和取证**。以 `task_complete`、`game60_confirmed` 和 `timed_confirmed` 核对到账。连续播放另看 `timed_media_completed`。12 月 12 日核对了两种媒体前台连续计时和到账，日常末轮截图为 `runs/20261212-093326-453704/screen-031-stage-end.jpg`。改动后用项目 `.venv` 跑 `python -m unittest discover -s tests -q` 和 `python -m py_compile coin_helper.py tests/test_automation.py`，并检查 `git diff --check`。当前 96 项离线测试通过。
 
 ## 改哪里、怎么验证
 
@@ -76,6 +80,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\run.ps1 -OpenGameCenter
 - 提交前检查 `git diff --check`。代码有变化时先跑 Python 语法检查，再验证改动涉及的阶段。回测报告写明完成进度、实际到账次数、人工介入和日志路径。保留提交所需的局部模板，运行日志、完整截图和本机环境由 `.gitignore` 排除。
 
 ## 优化日志
+
+### 2026-12-12
+
+- `browse_external` 对已核对并关闭的启动提示使用 `app-start-declined` 单张截图。未识别的应用锁仍记录 `app-lock`。`wait_for_page` 在结算恢复前再核对 `APP_LOCK` 是否仍在前台，避免重开时覆盖已返回的奖励页。回归覆盖两条路径。
+- 优惠活动的验证弹窗由已知验证容器和匹配的关闭键共同确认。程序保存 `promo-verification-dismissed`，仅关闭并返回。滑块、文字和图形验证的 4 张截图都通过 X 模板回放。
+- `is_lowprice_promo` 兼容网页和小游戏前台组件，计时结束再确认标题。明确的好物广告网页错误沿用既有退出恢复。游戏券层由 `game60_coupon_close` 用标题和按钮成对识别。
+- 10 秒浏览的原领取请求超时且余额未变时，由 `finish_browse10` 进入一次复查。`tap_browse10_row` 必须在新截图匹配原任务、领奖状态、奖励额和原次数才会重新点，日志为 `timed_claim_retried`。最终仍以 `timed_confirmed` 和次数增量为准。
 
 ### 2026-12-11
 

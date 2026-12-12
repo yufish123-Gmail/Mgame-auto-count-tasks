@@ -137,6 +137,33 @@ class AutomationTests(unittest.TestCase):
                 else:
                     phone.adb_call.assert_not_called()
 
+    def test_blocked_browse_uses_the_confirmed_prompt_capture_as_evidence(self):
+        self.trace.allow_app_launch = False
+        self.phone.foreground_component.return_value = helper.APP_START_PROMPT
+        with (
+            patch.object(helper, "time", Clock()),
+            patch.object(helper, "dismiss_app_start_prompt", return_value=True) as dismiss,
+        ):
+            self.assertTrue(helper.browse_external(self.phone, self.vision, self.trace))
+        dismiss.assert_called_once_with(self.phone, self.trace)
+        self.trace.snapshot.assert_not_called()
+        self.phone.return_to_mgame.assert_not_called()
+
+    def test_settlement_leaves_the_reward_in_place_if_the_lock_has_closed(self):
+        reward = object()
+        self.phone.frame.side_effect = [helper.ForegroundChanged(), reward]
+        self.phone.foreground.side_effect = [helper.APP_LOCK, helper.MGAME]
+        self.vision.match.return_value = None
+        with (
+            patch.object(helper, "time", Clock()),
+            patch.object(helper, "dismiss_app_start_prompt", return_value=False),
+            patch.object(helper, "observe", return_value=("reward", None)),
+        ):
+            result = helper.wait_for_page(self.phone, self.vision, {"reward"}, trace=self.trace, settling=True)
+        self.assertEqual(result, (reward, "reward", None))
+        self.trace.snapshot.assert_not_called()
+        self.phone.return_to_mgame.assert_not_called()
+
     def test_promo_landing_declines_a_confirmed_start_prompt_before_timeout(self):
         self.phone.frame.side_effect = helper.ForegroundChanged("dialog")
         self.phone.foreground.return_value = helper.APP_LOCK
@@ -316,6 +343,18 @@ class AutomationTests(unittest.TestCase):
         self.trace.snapshot.assert_called_once_with(
             self.phone, "game-coupon-dismissed", image=self.phone.frame.return_value, component=component,
         )
+
+    def test_game_return_welcome_coupon_requires_both_title_and_close(self):
+        image = object()
+        title = (331, 954, 743, 1041)
+        close = (496, 1871, 584, 1972)
+        for matches, expected in (
+            ({"game60_welcome_coupon_close": close}, None),
+            ({"game60_welcome_coupon_title": title}, None),
+            ({"game60_welcome_coupon_title": title, "game60_welcome_coupon_close": close}, close),
+        ):
+            self.vision.match.side_effect = lambda _image, name, *_args: matches.get(name)
+            self.assertEqual(helper.game60_coupon_close(self.vision, image), expected)
 
     def test_game_return_recovers_immediately_when_an_update_blocks_the_exit(self):
         self.phone.foreground_component.return_value = [helper.MGAME, helper.GAME_ACTIVITY]
@@ -733,6 +772,37 @@ class AutomationTests(unittest.TestCase):
             self.trace.record.assert_any_call("timed_verification_pending", rule="browse10", confirmed=1, pending=1)
             self.assertFalse(any(call.args[0] == "timed_no_remaining" for call in self.trace.record.call_args_list))
 
+    def test_browse_claim_retries_once_if_the_count_has_not_changed(self):
+        ready = (900, "claim", None)
+        icon = MagicMock()
+        with (
+            patch.object(helper, "close_share_dialog", return_value=False),
+            patch.object(helper, "game60_panel", return_value="list"),
+            patch.object(helper, "scan_game60", side_effect=[("list", ready), ("list", None)]),
+            patch.object(helper, "browse10_key", return_value=icon),
+            patch.object(helper, "browse10_reward", return_value=2),
+            patch.object(helper, "tap_browse10_row", return_value=310) as tap,
+            patch.object(helper, "confirm_reward_count", side_effect=[
+                helper.RewardUnconfirmed(310, 2, 310), ("list", 312),
+            ]),
+        ):
+            helper.finish_browse10(self.phone, self.vision, self.trace)
+        self.assertEqual(tap.call_count, 2)
+        self.assertEqual(tap.call_args.kwargs, {"expected_count": 310})
+        self.trace.record.assert_any_call("timed_claim_retried", rule="browse10", before=310, reward=2)
+
+    def test_browse_claim_does_not_retry_if_latest_capture_already_shows_credit(self):
+        icon = object()
+        with (
+            patch.object(helper, "browse10_rows", return_value=[(900, "claim", (850, 870, 1000, 930))]),
+            patch.object(helper, "matches_browse10", return_value=True),
+            patch.object(helper, "browse10_reward", return_value=2),
+            patch.object(helper, "timed_count", side_effect=[310, 312]),
+        ):
+            with self.assertRaises(helper.TaskRowMoved):
+                helper.tap_browse10_row(self.phone, self.vision, self.trace, icon, "claim", 2, expected_count=310)
+        self.phone.tap.assert_not_called()
+
     def test_pending_browse_row_blocks_go_but_allows_confirmed_claim(self):
         blocked_go, blocked_claim, other_go = (800, "go", None), (800, "claim", None), (900, "go", None)
         with (
@@ -1007,6 +1077,7 @@ class AutomationTests(unittest.TestCase):
 
     def test_goods_store_is_timed_in_app_and_rechecked_before_closing(self):
         self.vision.task = helper.TASKS[1]
+        self.vision.match.return_value = None
         component = [helper.MGAME, helper.AD_WEBVIEW]
         self.phone.foreground_component.return_value = component
         initial, fresh = object(), object()
@@ -1054,6 +1125,39 @@ class AutomationTests(unittest.TestCase):
         ])
         with patch.object(helper, "read_ocr", side_effect=["儿童乐园销量榜", "更多优惠"]):
             self.assertFalse(helper.is_ranked_promo(image, self.trace))
+
+    def test_lowprice_promo_accepts_the_game_container_and_rechecks_the_title(self):
+        self.phone.foreground_component.return_value = [helper.MGAME, helper.GAME_ACTIVITY]
+        clock = Clock()
+        with (
+            patch.object(helper, "time", clock),
+            patch.object(helper, "observe", return_value=("unknown", None)),
+            patch.object(helper, "is_lowprice_promo", side_effect=[True, False]),
+        ):
+            _, state, _ = helper.wait_for_page(self.phone, self.vision, {"promo_landing"}, trace=self.trace)
+            self.assertEqual(state, "promo_lowprice")
+            with self.assertRaisesRegex(helper.LandingUnconfirmed, "无法确认低价好物页"):
+                helper.browse_promo_page(self.phone, self.vision, self.trace, page=state, seconds=5)
+        self.assertGreaterEqual(clock.now, 7)
+        self.phone.back.assert_not_called()
+
+    def test_promo_verification_closes_only_the_confirmed_exit(self):
+        self.phone.foreground_component.return_value = [helper.MGAME, helper.VERIFICATION_ACTIVITY]
+        self.vision.match.side_effect = lambda _, name, *_args: (
+            (944, 677, 1006, 735) if name == "elephant_verification_close" else None
+        )
+        clock = Clock()
+        with (
+            patch.object(helper, "time", clock),
+            patch.object(helper, "observe", return_value=("unknown", None)),
+        ):
+            with self.assertRaisesRegex(helper.LandingUnconfirmed, "已关闭"):
+                helper.wait_for_page(self.phone, self.vision, {"promo_landing"}, trace=self.trace)
+        self.trace.record.assert_called_once_with(
+            "verification_dismissed", activity=helper.VERIFICATION_ACTIVITY, point=(975, 706),
+        )
+        self.phone.tap.assert_called_once_with((975, 706))
+        self.assertEqual(clock.waits, [])
 
     def test_promo_activity_restriction_is_reported_without_waiting_or_clicking(self):
         component = [helper.MGAME, helper.GAME_ACTIVITY]
