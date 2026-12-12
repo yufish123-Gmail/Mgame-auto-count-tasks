@@ -82,6 +82,38 @@ class AutomationTests(unittest.TestCase):
             self.assertFalse(helper.is_game_center(frame, self.trace))
             self.assertFalse(helper.is_game_center(frame, self.trace))
 
+    def test_game_center_requires_the_shortcut_overlay_to_clear_before_handoff(self):
+        overlay, ready = object(), object()
+        title = (85, 1304, 477, 1386)
+        close = (953, 1186, 1010, 1245)
+        self.phone.foreground_component.return_value = [helper.MGAME, helper.PROMO_WEBVIEW]
+        labels = json.dumps([{"text": label, "box": [0, 0, 1, 1]} for label in helper.GAME_CENTER_LABELS])
+        for resolved in (True, False):
+            with self.subTest(resolved=resolved):
+                self.phone.reset_mock()
+                self.trace.reset_mock()
+                self.phone.frame.side_effect = [overlay, ready]
+                self.vision.match.side_effect = lambda img, name, *_args: (
+                    {"game_center_shortcut_title": title, "game_center_shortcut_close": close if resolved else None}.get(name)
+                    if img is overlay else None
+                )
+                with (
+                    patch.object(helper, "Vision", return_value=self.vision),
+                    patch.object(helper, "read_ocr", return_value=labels),
+                    patch.object(helper, "time", Clock()),
+                ):
+                    if resolved:
+                        helper.open_game_center(self.phone, self.trace)
+                    else:
+                        with self.assertRaisesRegex(helper.Stop, "关闭按钮"):
+                            helper.open_game_center(self.phone, self.trace)
+                if resolved:
+                    self.phone.tap.assert_called_once_with((981, 1215))
+                    self.trace.record.assert_any_call("game_center_ready")
+                else:
+                    self.phone.tap.assert_not_called()
+                    self.trace.record.assert_not_called()
+
     def test_resume_recovers_only_from_recognized_exchange_store(self):
         frame = helper.np.zeros((2400, 1080, 3), dtype=helper.np.uint8)
         home = object()
@@ -551,10 +583,14 @@ class AutomationTests(unittest.TestCase):
         frame = helper.np.zeros((2400, 1080, 3), dtype=helper.np.uint8)
         profile = {"text": "我的", "box": [944, 133, 998, 157]}
         recommend = {"text": "推荐", "box": [80, 133, 133, 157]}
+        new_home = {"text": "首页", "box": [80, 133, 133, 157]}
+        unrelated_home = {"text": "首页", "box": [430, 133, 490, 157]}
         for labels, components, expected in (
             ([profile], [main], False),
             ([profile, recommend], [main, [helper.MGAME, helper.PROMO_ACTIVITY]], False),
             ([profile, recommend], [main, main], True),
+            ([profile, new_home], [main, main], True),
+            ([profile, unrelated_home], [main], False),
         ):
             with self.subTest(labels=labels, components=components):
                 self.phone.reset_mock()
@@ -1177,6 +1213,20 @@ class AutomationTests(unittest.TestCase):
         )
         self.phone.tap.assert_not_called()
         self.assertEqual(clock.waits, [])
+
+    def test_purple_sales_rank_rechecks_the_title_in_a_tighter_crop(self):
+        image = helper.np.full((2400, 1080, 3), (170, 40, 185), dtype=helper.np.uint8)
+        with patch.object(helper, "read_ocr", side_effect=["休闲玩乐 诮量榜", "休闲玩乐 销 量 榜"]) as ocr:
+            self.assertTrue(helper.is_ranked_promo(image, self.trace))
+        self.assertEqual(ocr.call_args.args[2], "promo-purple-rank-title.png")
+
+    def test_dark_store_banner_leaves_the_lower_navigation_available(self):
+        image = helper.np.zeros((2400, 1080, 3), dtype=helper.np.uint8)
+        image[1935:2035, 24:700] = 255
+        with patch.object(helper, "read_ocr", return_value="团购 技师 评价 更多推荐") as ocr:
+            self.assertTrue(helper.is_store_detail(image, self.trace, lower_tabs=True))
+            self.assertFalse(helper.is_store_detail(image, self.trace))
+        self.assertEqual(ocr.call_args.args[1].shape, (100, 676, 3))
 
     def test_promo_store_tab_recognition_requires_the_observed_labels(self):
         image = helper.np.full((2400, 1080, 3), 255, dtype=helper.np.uint8)

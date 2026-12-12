@@ -391,7 +391,7 @@ class Phone:
         raw = read_ocr(trace, image[top:2355], "recovery-home-tabs.png", layout=True, reuse=True)
         tabs = [(re.sub(r"\s+", "", line["text"]), line["box"]) for line in json.loads(raw)]
         profile = [box for label, box in tabs if label == "我的" and 880 < box[0] < 1030]
-        if len(profile) != 1 or not any(label == "推荐" for label, _ in tabs):
+        if len(profile) != 1 or not any(label in {"推荐", "首页"} and box[0] < 180 for label, box in tabs):
             return False
         if self.foreground_component() != main:
             return False
@@ -696,6 +696,10 @@ def is_ranked_promo(image, trace):
         title = read_ocr(trace, banner, "promo-rank-title.png", reuse=True)
         if re.search(r"好评榜|人气榜|热销榜|排行榜", re.sub(r"\s+", "", title)):
             return True
+        if np.mean((blue > 145) & (red > 70) & (green < 105)) >= 0.45:
+            title = read_ocr(trace, crop(image, (194, 331, 889, 432)), "promo-purple-rank-title.png", reuse=True)
+            if "销量榜" in re.sub(r"\s+", "", title):
+                return True
     if not orange_layout:
         return False
     title = read_ocr(trace, crop(image, (198, 301, 883, 417)), "promo-sales-rank-title.png", reuse=True)
@@ -1972,7 +1976,12 @@ def is_store_detail(image, trace, *, lower_tabs=False):
     tabs = crop(image, region)
     gray = cv2.cvtColor(tabs, cv2.COLOR_BGR2GRAY)
     if np.mean(gray > 185) < 0.65:
-        return False
+        if not lower_tabs:
+            return False
+        # A darker banner can cover the top of the wide crop without hiding the tabs.
+        tabs = crop(image, (24, 1935, 700, 2035))
+        if np.mean(cv2.cvtColor(tabs, cv2.COLOR_BGR2GRAY) > 185) < 0.65:
+            return False
     filename = "promo-store-tabs.png" if lower_tabs else "browse-store-tabs.png"
     labels = re.sub(r"\s+", "", read_ocr(trace, tabs, filename, reuse=True))
     expected = ("团购", "技师", "评价", "更多推荐") if lower_tabs else ("团购", "评价", "推荐")
@@ -2821,15 +2830,31 @@ def resume_browsing(phone, trace):
 def open_game_center(phone, trace):
     if phone.foreground_component() == APP_START_PROMPT:
         resume_browsing(phone, trace)
+    vision = Vision()
+    center_component = [MGAME, PROMO_WEBVIEW]
     link_tapped = False
     prompt_tapped = False
     for step in range(8):
         image = phone.frame()
-        trace.snapshot(phone, "game-center-navigation", image=image)
+        component = phone.foreground_component()
+        trace.snapshot(phone, "game-center-navigation", image=image, component=component)
+        shortcut_visible = component == center_component and vision.match(
+            image, "game_center_shortcut_title", (55, 1275, 540, 1415), 0.93,
+        )
+        if shortcut_visible:
+            close = vision.match(image, "game_center_shortcut_close", (916, 1150, 1045, 1265), 0.93)
+            if close:
+                if not prompt_tapped and phone.foreground_component() == center_component:
+                    point = center(close)
+                    phone.tap(point)
+                    trace.record("game_center_desktop_prompt_tapped", point=point, control="close")
+                    prompt_tapped = True
+                time.sleep(0.8)
+                continue
         result = read_ocr(trace, image, f"navigation-ocr-{step + 1}.png", layout=True)
         lines = [(re.sub(r"\s+", "", line["text"]), line["box"]) for line in json.loads(result)]
         text = "".join(label for label, _ in lines)
-        if re.search(r"桌面入[口囗]提示", text):
+        if shortcut_visible or re.search(r"桌面入[口囗]提示", text):
             if prompt_tapped:
                 time.sleep(0.8)
                 continue
