@@ -1233,7 +1233,7 @@ class AutomationTests(unittest.TestCase):
     def test_app_jump_reads_total_from_the_page(self):
         image = helper.np.zeros((125, 280, 3), dtype=helper.np.uint8)
         self.trace.ocr_samples = {}
-        with patch.object(helper, "read_ocr", side_effect=["( 0 / 7 )", "(8/8)", "(8/7)"]):
+        with patch.object(helper, "read_ocr", side_effect=["( 0 / 7 )", "(8/8)", "(8/7)", ""]):
             self.assertEqual(helper.app_jump_progress(image, (15, 25, 100, 75), self.trace), (0, 7))
             self.assertEqual(helper.app_jump_progress(image, (15, 25, 100, 75), self.trace), (8, 8))
             with self.assertRaises(helper.CountUnreadable):
@@ -1246,7 +1246,7 @@ class AutomationTests(unittest.TestCase):
         title = (15, 25, 100, 75)
         with (
             patch.object(helper, "save_image"),
-            patch.object(helper, "run_command", side_effect=[b"8/7", b"2/7", b"3/7"]) as command,
+            patch.object(helper, "run_command", side_effect=[b"8/7", b"8/7", b"2/7", b"3/7"]) as command,
         ):
             with self.assertRaises(helper.CountUnreadable):
                 helper.app_jump_progress(image, title, self.trace)
@@ -1254,7 +1254,7 @@ class AutomationTests(unittest.TestCase):
             self.assertEqual(helper.app_jump_progress(image.copy(), title, self.trace), (2, 7))
             image[55, 110] = 255
             self.assertEqual(helper.app_jump_progress(image, title, self.trace), (3, 7))
-        self.assertEqual(command.call_count, 3)
+        self.assertEqual(command.call_count, 4)
 
     def test_app_jump_finds_the_two_truncated_app_labels(self):
         title = (190, 1530, 570, 1570)

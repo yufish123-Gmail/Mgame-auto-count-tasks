@@ -679,6 +679,8 @@ class Trace:
                         summary["pid"] = entry["pid"]
                 if event == "device_ready":
                     summary["device_ready_at"] = entry["time"]
+                if event == "stages_ready":
+                    summary["startup_elapsed_seconds"] = entry["elapsed_seconds"]
                 if event == "phase_transition":
                     summary["last_phase_transition"] = {
                         "previous": entry["previous"], "next": entry["next"], "at": entry["time"],
@@ -2644,14 +2646,14 @@ def find_app_jump_list(phone, vision, image):
 
 
 def app_jump_progress(image, title, trace, *, reuse=True):
-    _, top, right, bottom = title
-    filename = "app-jump-progress.png"
-    values = read_progress_values(trace, crop(image, (right, top - 10, right + 160, bottom + 10)),
-                                  filename, reuse=reuse)
-    if len(values) != 1:
+    left, top, right, bottom = title
+    for filename, start in (("app-jump-progress.png", right), ("app-jump-progress-title.png", left)):
+        values = read_progress_values(trace, crop(image, (start, top - 10, right + 160, bottom + 10)),
+                                      filename, reuse=reuse)
+        if len(values) == 1:
+            return values[0]
         trace.ocr_samples.pop(filename, None)
-        raise CountUnreadable("未识别到跳转登录 APP 的进度和任务总数。")
-    return values[0]
+    raise CountUnreadable("未识别到跳转登录 APP 的进度和任务总数。")
 
 
 def app_jump_cards(image, title, vision, trace):
@@ -3226,6 +3228,7 @@ def main():
                             trace.record("task_complete", task=vision.task.key, evidence="final_reward_dialog")
                             settled.add(vision.task.key)
                         break
+                trace.record("stages_ready", elapsed_seconds=round(time.monotonic() - started, 2))
                 pending = run_requested_tasks(phone, trace, args.task, visions, settled)
                 exit_code = 2 if pending else 0
                 trace.record("run_finished", task=args.task, status="pending" if pending else "completed", exit_code=exit_code,
