@@ -730,6 +730,8 @@ class Trace:
                         stage["ending_chances"] = entry["chances"]
                         if "starting_chances" in stage:
                             stage["chances_delta"] = entry["chances"] - stage["starting_chances"]
+                            if stage["chances_delta"] < 0:
+                                stage["chances_decreased"] = True
                 if event == "screenshot" and entry.get("state") == "app-jump-start" and "chances" in entry:
                     stage.setdefault("starting_chances", entry["chances"])
                 if event == "screenshot" and entry.get("state") in {"stage-unsettled", "phase-pending"}:
