@@ -741,6 +741,19 @@ class AutomationTests(unittest.TestCase):
         self.assertEqual([call.kwargs.get("page") for call in find.call_args_list], [None, returned_page, returned_page, None])
         self.trace.record.assert_any_call("task_complete", task="page", completed=4, total=4)
 
+    def test_blocked_ad_retry_does_not_reuse_a_transient_task_row(self):
+        frame = object()
+        pages = [(frame, "ad", None), (frame, "ad", None), (frame, "task", None)]
+        with (
+            patch.object(helper, "tap_verified", return_value=frame),
+            patch.object(helper, "wait_for_page", side_effect=pages),
+            patch.object(helper, "browse_external", return_value=True),
+            patch.object(helper, "dismiss_ad"),
+        ):
+            self.assertEqual(helper.browse_one(self.phone, self.vision, self.trace, frame, (0, 5)), (None, None))
+
+        self.trace.record.assert_called_once_with("blocked_ad_retry", task="page")
+
     def test_page_retry_keeps_the_late_reward_instead_of_returning_to_the_list(self):
         self.trace.directory = Path("runs")
         frame = helper.np.zeros((2400, 1080, 3), dtype=helper.np.uint8)
@@ -1426,6 +1439,35 @@ class AutomationTests(unittest.TestCase):
                             helper.finish_app_jump(self.phone, self.vision, self.trace, set())
                         self.phone.tap.assert_called_once()
                     progress.assert_any_call(fresh, title, self.trace, reuse=False)
+
+    def test_app_jump_recaptures_a_missing_card_button_before_tapping(self):
+        package = "com.baidu.searchbox.lite"
+        title = (190, 900, 490, 935)
+        initial, fresh = object(), object()
+        old_claim = {package: ("百度极速版", "claim", (900, 2160, 1010, 2220))}
+        claim = {package: ("百度极速版", "claim", (900, 2200, 1010, 2260))}
+        go = {package: ("百度极速版", "go", (900, 2200, 1010, 2260))}
+        for second_read in (claim, go):
+            with self.subTest(second_read=second_read):
+                self.phone.reset_mock()
+                self.trace.reset_mock()
+                self.phone.frame.side_effect = [initial, fresh]
+                with (
+                    patch.object(helper, "time", Clock()),
+                    patch.object(helper, "game60_panel", return_value=initial),
+                    patch.object(helper, "find_app_jump_list", return_value=(initial, title)),
+                    patch.object(helper, "app_jump_title", return_value=title),
+                    patch.object(helper, "app_jump_progress", return_value=(7, 7)),
+                    patch.object(helper, "app_jump_cards", side_effect=[old_claim, {}, second_read, {}]) as cards,
+                ):
+                    if second_read == claim:
+                        helper.finish_app_jump(self.phone, self.vision, self.trace, set())
+                        self.phone.tap.assert_called_once_with((955, 2230))
+                    else:
+                        with self.assertRaises(helper.LandingUnconfirmed):
+                            helper.finish_app_jump(self.phone, self.vision, self.trace, set())
+                        self.phone.tap.assert_not_called()
+                cards.assert_any_call(fresh, title, self.vision, self.trace, reuse=False)
 
     def test_app_jump_claims_a_visible_reward_even_when_the_progress_is_full(self):
         package = "com.baidu.searchbox.lite"

@@ -662,6 +662,8 @@ class Trace:
             "browse_round_restarting": "round_restarts",
             "app_jump_total_recaptured": "total_recaptures",
             "app_jump_total_changed": "total_changes",
+            "app_jump_progress_retry": "progress_recaptures",
+            "app_jump_progress_recovered": "progress_recaptures_succeeded",
             "app_start_declined": "launch_prompts_declined",
         }
         stage_results = {"stage_deferred", "stage_unsettled", "stage_finished"}
@@ -675,8 +677,9 @@ class Trace:
                     summary["usb_waits"] += 1
                 if event == "run_started":
                     summary.update(task=entry["task"], status="running", started_at=entry["time"])
-                    if "pid" in entry:
-                        summary["pid"] = entry["pid"]
+                    for field in ("pid", "quiet", "allow_app_launch"):
+                        if field in entry:
+                            summary[field] = entry[field]
                 if event == "device_ready":
                     summary["device_ready_at"] = entry["time"]
                 if event == "stages_ready":
@@ -1387,7 +1390,8 @@ def browse_one(phone, vision, trace, before, progress):
         after, state, _ = page
         if state in {"task", "task_unavailable", "list"}:
             trace.record("blocked_ad_retry", task=vision.task.key)
-            return None, page
+            # The panel can redraw the task row after dismissing an ad.
+            return None, None
     trace.snapshot(phone, state, image=after)
     trace.evidence(after, state, None, f"reward{label}.png")
     before_count, after_count = crop(before, CHANCES), crop(after, CHANCES)
@@ -2658,7 +2662,7 @@ def app_jump_progress(image, title, trace, *, reuse=True):
     raise CountUnreadable("未识别到跳转登录 APP 的进度和任务总数。")
 
 
-def app_jump_cards(image, title, vision, trace):
+def app_jump_cards(image, title, vision, trace, *, reuse=True):
     top = title[1] + 108
     bottom = min(2320, title[1] + 715)
     left_names = crop(image, (290, top, 455, bottom))
@@ -2666,7 +2670,7 @@ def app_jump_cards(image, title, vision, trace):
     divider = np.full((28, 165, 3), 255, dtype=np.uint8)
     labels = np.concatenate((left_names, divider, right_names), axis=0)
     labels = cv2.resize(labels, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
-    result = read_ocr(trace, labels, "app-jump-cards.png", layout=True, reuse=True)
+    result = read_ocr(trace, labels, "app-jump-cards.png", layout=True, reuse=reuse)
     right_start = bottom - top + divider.shape[0]
     clipped_prefixes = {"百度极速版": "百度极速", "头条极速": "头条极"}
     cards = {}
@@ -2850,7 +2854,15 @@ def finish_app_jump(phone, vision, trace, attempted):
             raise LandingUnconfirmed("点击前跳转登录 APP 的任务组已离开当前画面。")
         verified = app_jump_cards(fresh, fresh_title, vision, trace).get(package)
         if not verified or verified[1] != action:
-            raise LandingUnconfirmed(f"点击前未能重新确认{name}的入口状态。")
+            trace.record("app_jump_card_retry", package=package, action=action)
+            fresh = phone.frame()
+            fresh_title = app_jump_title(fresh, vision)
+            if not fresh_title or not vision.match(fresh, "panel", (270, 555, 800, 688)):
+                raise LandingUnconfirmed("入口复拍时未能重新定位跳转登录 APP 任务组。")
+            verified = app_jump_cards(fresh, fresh_title, vision, trace, reuse=False).get(package)
+            if not verified or verified[1] != action:
+                raise LandingUnconfirmed(f"点击前未能重新确认{name}的入口状态。")
+            trace.record("app_jump_card_recovered", package=package, action=action)
         box = verified[2]
         trace.progress(f"跳转登录 APP {completed}/{total} · {name}")
         phone.tap(center(box))
@@ -3208,7 +3220,8 @@ def main():
             trace = Trace("execute" if args.execute else "offline" if args.image else "preview",
                           allow_app_launch=args.allow_app_launch, quiet=args.quiet)
             if args.execute:
-                trace.record("run_started", task=args.task, quiet=args.quiet, pid=os.getpid())
+                trace.record("run_started", task=args.task, quiet=args.quiet,
+                             allow_app_launch=args.allow_app_launch, pid=os.getpid())
                 if args.quiet:
                     print(f"开始执行 {args.task}。运行记录：{trace.directory}", flush=True)
             visions = [Vision(task) for task in TASKS if args.task in {"daily", "all", task.key}]

@@ -6,6 +6,10 @@
 
 排查 APP 跳转进度识别时，可按 `app_jump_progress_retry` 和 `app_jump_progress_recovered` 对照复拍结果。复拍仍无法确认时，检查后续 `stage_recovery` 的原因。
 
+浏览任务出现 `blocked_ad_retry` 时，关闭广告后的任务行可能会重绘。让 `find_task` 从新截图重新定位，保持既有进度核对和四次尝试上限。核对 `run_started` 的 `quiet`、`allow_app_launch` 可还原当次启动设置。
+
+2026-12-28 真机日志在 `runs/20261228-002815-891837/`。八个日常阶段与 APP 跳转 8/8 均由程序完成。APP 跳转有一次未确认头条极速入口触发阶段恢复。下一轮可用 `app_jump_card_retry`、`app_jump_card_recovered` 核对是否能在原地恢复。广告返回和卡片复拍的本轮修改在真机运行结束后按日志回归，尚待同类场景实机复测。
+
 本项目生成的计划、日志、截图及其他临时文件均保存在仓库目录内。计划用 `.planning/`，运行证据用 `runs/`。
 
 ## 接手后先做什么
