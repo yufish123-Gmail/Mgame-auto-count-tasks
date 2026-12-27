@@ -4,6 +4,8 @@
 
 开始工作时先读 [项目状态](项目状态.md)，核对最近回测、证据路径和待验证项。
 
+排查 APP 跳转进度识别时，可按 `app_jump_progress_retry` 和 `app_jump_progress_recovered` 对照复拍结果。复拍仍无法确认时，检查后续 `stage_recovery` 的原因。
+
 本项目生成的计划、日志、截图及其他临时文件均保存在仓库目录内。计划用 `.planning/`，运行证据用 `runs/`。
 
 ## 接手后先做什么

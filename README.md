@@ -153,6 +153,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\run.ps1 -OpenGameCenter
 ### 2026-12-27
 
 - APP 跳转的末次领币次数低于起始读数时，摘要标记 `chances_decreased`，便于核对截图和余额。
+- APP 跳转进度首次识别失败时，先原地复拍一次，重新确认任务面板和标题并独立识别。复拍仍无法确认时交给阶段恢复。
 
 ### 2026-12-26
 

@@ -2787,7 +2787,16 @@ def finish_app_jump(phone, vision, trace, attempted):
                     return
                 raise Stop("跳转登录 APP 任务已移出列表，未核对最终进度。")
             image, title = result
-            completed, total = app_jump_progress(image, title, trace)
+            try:
+                completed, total = app_jump_progress(image, title, trace)
+            except CountUnreadable:
+                trace.record("app_jump_progress_retry")
+                image = phone.frame()
+                title = app_jump_title(image, vision)
+                if not vision.match(image, "panel", (270, 555, 800, 688)) or not title or title[1] > 1580:
+                    raise LandingUnconfirmed("进度复拍时未能重新定位跳转登录 APP 任务组。")
+                completed, total = app_jump_progress(image, title, trace, reuse=False)
+                trace.record("app_jump_progress_recovered", completed=completed, total=total)
             if previous is None and refresh == 0:
                 trace.snapshot(phone, "app-jump-start", image=image)
             if task_total is not None and total != task_total:

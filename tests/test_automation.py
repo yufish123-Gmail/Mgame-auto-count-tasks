@@ -1350,6 +1350,44 @@ class AutomationTests(unittest.TestCase):
         daily.assert_not_called()
         self.trace.record.assert_any_call("app_jump_result", package=package, before=7, after=8)
 
+    def test_app_jump_recaptures_unreadable_progress_before_reading_cards(self):
+        image, fresh = object(), object()
+        title = (190, 900, 490, 935)
+        self.phone.frame.return_value = fresh
+        with (
+            patch.object(helper, "game60_panel", return_value=image),
+            patch.object(helper, "find_app_jump_list", return_value=(image, title)),
+            patch.object(helper, "app_jump_title", return_value=title),
+            patch.object(helper, "app_jump_progress",
+                         side_effect=[helper.CountUnreadable("OCR"), (7, 7)]) as progress,
+            patch.object(helper, "app_jump_cards", return_value={}) as cards,
+        ):
+            helper.finish_app_jump(self.phone, self.vision, self.trace, set())
+
+        self.phone.frame.assert_called_once_with()
+        progress.assert_called_with(fresh, title, self.trace, reuse=False)
+        cards.assert_called_once_with(fresh, title, self.vision, self.trace)
+        self.trace.record.assert_any_call("app_jump_progress_recovered", completed=7, total=7)
+        self.phone.tap.assert_not_called()
+
+    def test_app_jump_stops_if_progress_stays_unreadable_after_recapture(self):
+        image = object()
+        title = (190, 900, 490, 935)
+        with (
+            patch.object(helper, "game60_panel", return_value=image),
+            patch.object(helper, "find_app_jump_list", return_value=(image, title)),
+            patch.object(helper, "app_jump_title", return_value=title),
+            patch.object(helper, "app_jump_progress", side_effect=helper.CountUnreadable("OCR")) as progress,
+            patch.object(helper, "app_jump_cards") as cards,
+            self.assertRaises(helper.CountUnreadable),
+        ):
+            helper.finish_app_jump(self.phone, self.vision, self.trace, set())
+
+        self.phone.frame.assert_called_once_with()
+        self.assertEqual(progress.call_count, 2)
+        cards.assert_not_called()
+        self.phone.tap.assert_not_called()
+
     def test_app_jump_confirms_a_changed_total_before_tapping_another_card(self):
         package = "com.baidu.BaiduMap"
         image = object()
