@@ -491,6 +491,41 @@ class AutomationTests(unittest.TestCase):
         self.assertEqual(clock.waits, [0.6])
         self.trace.record.assert_any_call("round_progress_recheck", completed=0, expected=1, total=2)
 
+    def test_reward_with_stale_progress_reopens_the_list_without_repeating_the_round(self):
+        clock = Clock()
+        for refreshed in ((1, 2), (0, 2)):
+            with self.subTest(refreshed=refreshed):
+                self.phone.reset_mock()
+                with (
+                    patch.object(helper, "time", clock),
+                    patch.object(helper, "dismiss_reward", return_value=(None, None)),
+                    patch.object(helper, "find_task", return_value=object()),
+                    patch.object(helper, "read_progress", side_effect=[(0, 2)] * 9 + [refreshed]),
+                    patch.object(helper, "timed_count", side_effect=[10, 12, 12]),
+                    patch.object(helper, "browse_one", side_effect=[("reward", None), ("reward_final", None)]) as browse,
+                ):
+                    if refreshed == (1, 2):
+                        helper.finish_task(self.phone, self.vision, self.trace)
+                        self.assertEqual([call.args[-1] for call in browse.call_args_list], [(0, 2), (1, 2)])
+                    else:
+                        with self.assertRaises(helper.RoundUnsettled):
+                            helper.finish_task(self.phone, self.vision, self.trace)
+                        browse.assert_called_once()
+                self.phone.recover_mgame_main.assert_called_once_with(self.vision, self.trace)
+
+    def test_forward_progress_jump_requests_a_fresh_stage_read(self):
+        with (
+            patch.object(helper, "dismiss_reward", return_value=(None, None)),
+            patch.object(helper, "find_task", return_value=object()),
+            patch.object(helper, "read_progress", side_effect=[(7, 10), (9, 10)]),
+            patch.object(helper, "browse_one", return_value=("reward", None)) as browse,
+            self.assertRaises(helper.LandingUnconfirmed),
+        ):
+            helper.finish_task(self.phone, self.vision, self.trace)
+
+        browse.assert_called_once()
+        self.trace.record.assert_any_call("round_progress_advanced", expected=8, completed=9, total=10)
+
     def test_reward_animation_gets_a_fresh_progress_read_before_any_restart(self):
         clock = Clock()
         with (

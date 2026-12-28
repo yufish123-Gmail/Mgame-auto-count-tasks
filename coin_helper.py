@@ -1564,6 +1564,8 @@ def finish_task(phone, vision, trace, *, allow_missing=False):
                 progress = refreshed
                 reward = "progress_confirmed"
                 break
+            if refreshed[1] == total and refreshed[0] > expected:
+                raise LandingUnconfirmed(f"列表进度已超过本轮目标，重新读取当前段：{refreshed[0]}/{total}。")
             if refreshed != progress:
                 raise Stop(f"广告关闭后进度异常变化：{refreshed[0]}/{refreshed[1]}。")
             if not restarted and attempt < 3 and (blocked_streak >= 2 or attempt == 1 and vision.task.key == "promo"):
@@ -1612,9 +1614,19 @@ def finish_task(phone, vision, trace, *, allow_missing=False):
                 if frame is None:
                     break
                 refreshed = read_progress(frame, vision, trace, f"{label}-recheck")
-            if (frame is not None and refreshed == progress
-                and timed_count(round_start, trace, f"{label}-prior") == timed_count(frame, trace, label)):
-                raise LandingUnconfirmed("奖励弹窗关闭后，进度和领币次数均未增加，将重新核对当前阶段。")
+            if frame is not None and refreshed == progress:
+                prior_count = timed_count(round_start, trace, f"{label}-prior")
+                current_count = timed_count(frame, trace, label)
+                if prior_count == current_count:
+                    raise LandingUnconfirmed("奖励弹窗关闭后，进度和领币次数均未增加，将重新核对当前阶段。")
+                if prior_count is not None and current_count == prior_count + vision.task.reward:
+                    trace.record("round_progress_list_refresh", expected=expected, total=total,
+                                 before=prior_count, after=current_count)
+                    phone.recover_mgame_main(vision, trace)
+                    frame = find_task(phone, vision, trace, allow_missing=last_round)
+                    refreshed = read_progress(frame, vision, trace, f"{label}-reopened") if frame is not None else None
+                    if refreshed == progress:
+                        raise RoundUnsettled(f"奖励已到账，重进列表后仍显示 {progress[0]}/{total}，等待进度同步。")
         if frame is None:
             after = phone.frame()
             after_count = timed_count(after, trace, f"{vision.task.key}-{expected}-after")
@@ -1625,6 +1637,9 @@ def finish_task(phone, vision, trace, *, allow_missing=False):
             break
         progress = refreshed
         if progress != (expected, total):
+            if progress[1] == total and progress[0] > expected:
+                trace.record("round_progress_advanced", expected=expected, completed=progress[0], total=total)
+                raise LandingUnconfirmed(f"列表进度已超过本轮目标，重新读取当前段：{progress[0]}/{total}。")
             raise Stop(f"预期进度 {expected}/{total}，实际 {progress[0]}/{progress[1]}。")
         trace.progress(f"已核对进度 {expected}/{total}。")
     trace.record("task_complete", task=vision.task.key, completed=total, total=total)
@@ -3314,9 +3329,11 @@ def main():
         if trace:
             if args.execute:
                 try:
-                    print("运行摘要 " + json.dumps(trace.execution_summary(), ensure_ascii=False, separators=(",", ":")))
-                except (OSError, ValueError):
-                    pass
+                    summary = json.dumps(trace.execution_summary(), ensure_ascii=False, separators=(",", ":"))
+                    print("运行摘要 " + summary, flush=True)
+                    (trace.directory / "summary.json").write_text(summary + "\n", encoding="utf-8")
+                except (OSError, ValueError) as exc:
+                    print(f"无法保存运行摘要：{exc}", file=sys.stderr, flush=True)
             print(f"运行记录：{trace.directory}")
 
 

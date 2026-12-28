@@ -4,6 +4,10 @@
 
 开始工作时先读 [项目状态](项目状态.md)，核对最近回测、证据路径和待验证项。
 
+静默执行结束后，先读本轮目录的 `summary.json`。如果浏览奖励到账后任务进度尚未同步，用 `round_progress_list_refresh` 核对首末次数，再检查重进列表后的进度；仍未同步时由阶段补扫处理。
+
+2026-12-29 真机首次在好物 7/10 停机，截图为 `runs/20261229-003437-331332/screen-048-stopped.jpg`；首次续跑在延迟进度跳至 9/10 时停机。后续由程序从当前进度完成，终态见 `runs/20261229-004325-508150/summary.json`。提前核对次数与列表前跳两条分支用离线回归覆盖。
+
 排查 APP 跳转进度识别时，可按 `app_jump_progress_retry` 和 `app_jump_progress_recovered` 对照复拍结果。复拍仍无法确认时，检查后续 `stage_recovery` 的原因。
 
 浏览任务出现 `blocked_ad_retry` 时，关闭广告后的任务行可能会重绘。让 `find_task` 从新截图重新定位，保持既有进度核对和四次尝试上限。核对 `run_started` 的 `quiet`、`allow_app_launch` 可还原当次启动设置。
