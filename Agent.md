@@ -6,6 +6,10 @@
 
 静默执行结束后，先读本轮目录的 `summary.json`。如果浏览奖励到账后任务进度尚未同步，用 `round_progress_list_refresh` 核对首末次数，再检查重进列表后的进度；仍未同步时由阶段补扫处理。
 
+`mango_pip_closed` 记录芒果 TV 的画中画归属与任务 ID。程序仅在美团前台且 Android 任务记录确认画中画属于芒果 TV 时关闭该应用，操作前保存 `mango-pip` 截图。浏览阶段启动、从芒果 TV 广告返回和恢复美团主界面时均可触发。
+
+2026-12-30 真机两次在画中画遮挡后停机。首次停机图为 `runs/20261230-002743-077041/screen-007-stopped.jpg`，第二次为 `runs/20261230-002959-797152/screen-222-stopped.jpg`。补跑 `page` 后达到 5/5，再跑 `appjump` 达到 8/8。终态见 `runs/20261230-011100-766745/summary.json`。
+
 2026-12-29 真机首次在好物 7/10 停机，截图为 `runs/20261229-003437-331332/screen-048-stopped.jpg`；首次续跑在延迟进度跳至 9/10 时停机。后续由程序从当前进度完成，终态见 `runs/20261229-004325-508150/summary.json`。提前核对次数与列表前跳两条分支用离线回归覆盖。
 
 排查 APP 跳转进度识别时，可按 `app_jump_progress_retry` 和 `app_jump_progress_recovered` 对照复拍结果。复拍仍无法确认时，检查后续 `stage_recovery` 的原因。

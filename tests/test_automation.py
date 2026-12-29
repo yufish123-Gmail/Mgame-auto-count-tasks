@@ -23,6 +23,25 @@ class Clock:
 
 
 class AutomationTests(unittest.TestCase):
+    def test_close_mango_pip_requires_pinned_task_owned_by_mango(self):
+        package = helper.APP_JUMP_TARGETS["芒果TV"]
+        for mode, owner in (("pinned", package), ("fullscreen", package), ("pinned", "another.app")):
+            with self.subTest(mode=mode, owner=owner):
+                phone = MagicMock()
+                trace = MagicMock()
+                phone.foreground.return_value = helper.MGAME
+                phone.adb_call.return_value = (
+                    f"  * Task{{abc #100 U=0 mode={mode} sz=1}}\n"
+                    f"    * Hist  #0: ActivityRecord{{def u0 {owner}/.Player t100}}\n"
+                ).encode()
+                helper.Phone.close_mango_pip(phone, trace)
+                if mode == "pinned" and owner == package:
+                    phone.adb_call.assert_called_with("shell", "am", "force-stop", "--user", "current", package)
+                    trace.record.assert_called_once_with("mango_pip_closed", package=package, task_id="100")
+                else:
+                    phone.adb_call.assert_called_once_with("shell", "dumpsys", "activity", "activities")
+                    trace.record.assert_not_called()
+
     def setUp(self):
         self.phone = MagicMock()
         self.trace = MagicMock()

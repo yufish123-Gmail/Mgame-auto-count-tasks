@@ -308,6 +308,22 @@ class Phone:
         self.require_mgame()
         self.adb_call("shell", "input", "keyevent", "4")
 
+    def close_mango_pip(self, trace):
+        package = APP_JUMP_TARGETS["芒果TV"]
+        activities = self.adb_call("shell", "dumpsys", "activity", "activities").decode(errors="replace")
+        for task in re.split(r"(?m)(?=^\s*\* Task\{)", activities):
+            header = re.match(r"\s*\* Task\{[^\n]*? #(\d+)[^\n]*\bmode=pinned\b", task)
+            if not header or not re.search(
+                rf"\* Hist\s+#\d+: ActivityRecord\{{[^\n]* {re.escape(package)}/\S+ t{header[1]}\}}", task
+            ):
+                continue
+            if self.foreground() != MGAME:
+                return
+            trace.snapshot(self, "mango-pip")
+            self.adb_call("shell", "am", "force-stop", "--user", "current", package)
+            trace.record("mango_pip_closed", package=package, task_id=header[1])
+            return
+
     def home(self, *, recovery=False):
         if not recovery:
             self.require_mgame()
@@ -367,6 +383,7 @@ class Phone:
                 raise Stop("切换后未确认Mgame主界面已打开。")
             time.sleep(0.4)
         trace.record("recovery_main_confirmed")
+        self.close_mango_pip(trace)
 
     def restart_mgame(self, vision, trace):
         self.require_mgame()
@@ -664,6 +681,10 @@ class Trace:
             "app_jump_total_changed": "total_changes",
             "app_jump_progress_retry": "progress_recaptures",
             "app_jump_progress_recovered": "progress_recaptures_succeeded",
+            "app_jump_card_retry": "card_recaptures",
+            "app_jump_card_recovered": "card_recaptures_succeeded",
+            "round_progress_list_refresh": "reward_progress_refreshes",
+            "round_progress_advanced": "progress_advances",
             "app_start_declined": "launch_prompts_declined",
         }
         stage_results = {"stage_deferred", "stage_unsettled", "stage_finished"}
@@ -1340,6 +1361,8 @@ def browse_external(phone, vision, trace, *, seconds=None, unlock_timeout=0):
                 return False
             time.sleep(0.35)
     phone.return_to_mgame()
+    if package == APP_JUMP_TARGETS["芒果TV"]:
+        phone.close_mango_pip(trace)
     return package == APP_LOCK
 
 
@@ -1502,8 +1525,11 @@ def dismiss_reward(phone, vision, trace):
 def recover_ad_round(phone, vision, trace, failure):
     trace.record("ad_recovery", reason=str(failure))
     trace.snapshot(phone, "ad-recovery")
-    if phone.foreground() != MGAME:
+    package = phone.foreground()
+    if package != MGAME:
         phone.return_to_mgame()
+        if package == APP_JUMP_TARGETS["芒果TV"]:
+            phone.close_mango_pip(trace)
     else:
         image = phone.frame()
         state, _ = observe(image, vision, trace)
@@ -3244,6 +3270,8 @@ def main():
             if args.execute:
                 trace.record("device_ready")
                 settled = set()
+                if visions and phone.foreground() == MGAME:
+                    phone.close_mango_pip(trace)
                 if args.task == "appjump" and phone.foreground_component() == APP_START_PROMPT:
                     resume_browsing(phone, trace)
                 current = resume_browsing(phone, trace) if visions else None
