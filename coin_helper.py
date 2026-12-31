@@ -54,6 +54,8 @@ GOODS_EXTERNAL_APPS = {
     "com.ss.android.article.lite", "cn.missevan", "com.sina.weibo",
     "com.quark.browser", "com.taobao.idlefish", "com.phoenix.read",
 }
+# 任务行广告弹窗点开后可能直接进入的应用；只在 page/goods 的重复浏览中启用。
+BROWSE_AD_LANDING_APPS = {"com.hunantv.imgo.activity"}
 GAME_ACTIVITY = "com.meituan.android.mgc.container.MGCGameActivity"
 GAME_AD = "com.windmill.sdk.widget.InterstitialView_4012001"
 GAME_AD_COMPACT = "com.windmill.sdk.widget.InterstitialView_4012003"
@@ -831,6 +833,10 @@ class Trace:
 
 def observe(image, vision, trace=None):
     state, box = vision.identify(image)
+    if state == "unknown" and trace and vision.task.key in {"page", "goods"}:
+        box = browse_ad_button(image, trace)
+        if box:
+            return "ad", box
     if state == "unknown" and vision.task.key == "promo" and trace:
         box = vision.promo_button(image, trace)
         if box:
@@ -902,6 +908,45 @@ def promo_fullscreen_button(image, activity, trace):
         text = read_ocr(trace, crop(image, DOUYIN_OPEN_BUTTON), "promo-fullscreen-button.png", reuse=True)
         if re.sub(r"\s+", "", text) == "点击打开或下载第三方应用":
             return DOUYIN_OPEN_BUTTON
+    return None
+
+
+def is_yellow_button(image, box):
+    pixels = crop(image, box)
+    mask = cv2.inRange(cv2.cvtColor(pixels, cv2.COLOR_BGR2HSV), (18, 120, 150), (40, 255, 255))
+    return cv2.countNonZero(mask) >= 0.6 * mask.size
+
+
+def browse_ad_button(image, trace):
+    """识别任务行广告弹窗中「点击并浏览N秒领奖励」的黄色按钮。
+
+    同一弹窗的创意会换图，按钮宽度随之缩放（点评 791 像素、芒果 TV 755 像素），
+    固定模板在两次之间得分由 0.97 掉到 0.41，因此先按颜色定位宽条按钮，
+    再读按钮文字确认，宽度和创意变化都不会漏。
+    """
+    if not trace:
+        return None
+    hsv = cv2.cvtColor(image[1249:2190], cv2.COLOR_BGR2HSV)
+    yellow = cv2.inRange(hsv, (18, 120, 150), (40, 255, 255))
+    count, _, stats, _ = cv2.connectedComponentsWithStats(yellow, 8)
+    candidates = []
+    for index in range(1, count):
+        left, top, width, height, area = (int(value) for value in stats[index])
+        top += 1249
+        if area < 20000 or width < 400 or height < 60 or width / height < 2.2:
+            continue
+        # 弹窗按钮位于广告卡片下方，排除顶部横幅和右侧任务按钮。
+        if not 1250 <= top <= 1950:
+            continue
+        candidates.append((area, (left, top, left + width, top + height)))
+    for _, box in sorted(candidates, reverse=True)[:2]:
+        # 按钮紧贴裁剪边时 OCR 会把「点」读成「占」，留边并放宽字形要求。
+        if not is_yellow_button(image, box):
+            continue
+        padded = crop(image, (max(0, box[0] - 8), box[1] - 8, box[2] + 8, box[3] + 8))
+        text = read_ocr(trace, padded, "browse-ad-button.png", reuse=True)
+        if re.search(r"击并浏览\d{1,2}秒领", re.sub(r"\s+", "", text)):
+            return box
     return None
 
 
@@ -1275,6 +1320,9 @@ def browse_external(phone, vision, trace, *, seconds=None, unlock_timeout=0):
     landing_apps = LANDING_APPS | PROMO_EXTERNAL_APPS | GOODS_EXTERNAL_APPS
     repeated_browse = vision.task.key in {"page", "goods"}
     allow_launch = trace.allow_app_launch and repeated_browse
+    if repeated_browse:
+        # 重复浏览的广告卡片可能直接打开合作应用，按包名确认后照常计时并返回。
+        landing_apps |= BROWSE_AD_LANDING_APPS
     if allow_launch:
         landing_apps |= BROWSE_APP_LAUNCH_TARGETS.values()
     seconds = vision.task.seconds if seconds is None else seconds

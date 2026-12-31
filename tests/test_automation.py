@@ -23,6 +23,14 @@ class Clock:
 
 
 class AutomationTests(unittest.TestCase):
+    def test_browse_ad_button_rechecks_text_at_the_same_yellow_position(self):
+        image = helper.np.zeros((2400, 1080, 3), dtype=helper.np.uint8)
+        image[1450:1560, 160:920] = (0, 225, 255)
+        trace = MagicMock()
+        with patch.object(helper, "read_ocr", side_effect=["点击并浏览5秒领奖励", "立即领取优惠券"]):
+            self.assertEqual(helper.browse_ad_button(image, trace), (160, 1450, 920, 1560))
+            self.assertIsNone(helper.browse_ad_button(image, trace))
+
     def test_close_mango_pip_requires_pinned_task_owned_by_mango(self):
         package = helper.APP_JUMP_TARGETS["芒果TV"]
         for mode, owner in (("pinned", package), ("fullscreen", package), ("pinned", "another.app")):
