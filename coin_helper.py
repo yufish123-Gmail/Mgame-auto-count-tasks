@@ -698,6 +698,8 @@ class Trace:
                 event = entry["event"]
                 if event == "usb_reconnect_wait":
                     summary["usb_waits"] += 1
+                if event == "mango_pip_closed":
+                    summary["mango_pip_closures"] = summary.get("mango_pip_closures", 0) + 1
                 if event == "run_started":
                     summary.update(task=entry["task"], status="running", started_at=entry["time"])
                     for field in ("pid", "quiet", "allow_app_launch"):

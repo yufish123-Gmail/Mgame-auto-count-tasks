@@ -23,6 +23,14 @@ class Clock:
 
 
 class AutomationTests(unittest.TestCase):
+    def test_summary_counts_pip_closures_before_and_during_stages(self):
+        with TemporaryDirectory() as directory, patch.object(helper, "ROOT", Path(directory)):
+            trace = helper.Trace("execute")
+            trace.record("mango_pip_closed", task_id="101")
+            trace.stage = "goods"
+            trace.record("mango_pip_closed", task_id="102")
+            self.assertEqual(trace.execution_summary()["mango_pip_closures"], 2)
+
     def test_browse_ad_button_rechecks_text_at_the_same_yellow_position(self):
         image = helper.np.zeros((2400, 1080, 3), dtype=helper.np.uint8)
         image[1450:1560, 160:920] = (0, 225, 255)
